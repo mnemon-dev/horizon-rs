@@ -1,0 +1,22 @@
+[package]
+name = "horizon-retrieve"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["full"] }
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+thiserror = "2"
+anyhow = "1"
+parking_lot = "0.12"
+horizon-safety = { path = "../horizon-safety" }
+horizon-llm = { path = "../horizon-llm" }
+horizon-store = { path = "../horizon-store" }
+horizon-view = { path = "../horizon-view" }
+horizon-consolidate = { path = "../horizon-consolidate" }
