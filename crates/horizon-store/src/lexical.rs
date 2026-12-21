@@ -196,47 +196,127 @@ fn nan_safe_less(a: &Scored, b: &Scored) -> bool {
     (a.score == b.score && a.id < b.id) || a.score > b.score
 }
 
-/// Exact stable merge sort matching Go's `sort.SliceStable` when `NaN` scores exist.
+fn go_insertion_sort_scored(data: &mut [Scored], a: usize, b: usize) {
+    for i in (a + 1)..b {
+        let mut j = i;
+        while j > a && nan_safe_less(&data[j], &data[j - 1]) {
+            data.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+}
+
+fn go_swap_range_scored(data: &mut [Scored], a: usize, b: usize, n: usize) {
+    for i in 0..n {
+        data.swap(a + i, b + i);
+    }
+}
+
+fn go_rotate_scored(data: &mut [Scored], a: usize, m: usize, b: usize) {
+    let mut i = m - a;
+    let mut j = b - m;
+    while i != j {
+        if i > j {
+            go_swap_range_scored(data, m - i, m, j);
+            i -= j;
+        } else {
+            go_swap_range_scored(data, m - i, m + j - i, i);
+            j -= i;
+        }
+    }
+    go_swap_range_scored(data, m - i, m, i);
+}
+
+fn go_sym_merge_scored(data: &mut [Scored], a: usize, m: usize, b: usize) {
+    if m - a == 1 {
+        let mut i = m;
+        let mut j = b;
+        while i < j {
+            let h = i + (j - i) / 2;
+            if nan_safe_less(&data[h], &data[a]) {
+                i = h + 1;
+            } else {
+                j = h;
+            }
+        }
+        for k in a..(i - 1) {
+            data.swap(k, k + 1);
+        }
+        return;
+    }
+    if b - m == 1 {
+        let mut i = a;
+        let mut j = m;
+        while i < j {
+            let h = i + (j - i) / 2;
+            if !nan_safe_less(&data[m], &data[h]) {
+                i = h + 1;
+            } else {
+                j = h;
+            }
+        }
+        let mut k = m;
+        while k > i {
+            data.swap(k, k - 1);
+            k -= 1;
+        }
+        return;
+    }
+
+    let mid = a + (b - a) / 2;
+    let n = mid + m;
+    let (mut start, mut r) = if m > mid { (n - b, mid) } else { (a, m) };
+    let p = n - 1;
+    while start < r {
+        let c = start + (r - start) / 2;
+        if !nan_safe_less(&data[p - c], &data[c]) {
+            start = c + 1;
+        } else {
+            r = c;
+        }
+    }
+    let end = n - start;
+    if start < m && m < end {
+        go_rotate_scored(data, start, m, end);
+    }
+    if a < start && start < mid {
+        go_sym_merge_scored(data, a, start, mid);
+    }
+    if mid < end && end < b {
+        go_sym_merge_scored(data, mid, end, b);
+    }
+}
+
+/// Exact 1:1 port of Go's `sort.SliceStable` (`stable_func` + `insertionSort_func` + `symMerge_func`)
+/// so non-transitive `NaN` comparisons produce identical ordering to Go.
 fn stable_sort_with_nan(hits: &mut [Scored]) {
     let n = hits.len();
     if n <= 1 {
         return;
     }
-    let mut width = 1usize;
-    let mut buf = hits.to_vec();
-    while width < n {
-        let mut i = 0usize;
-        while i < n {
-            let left = i;
-            let mid = (i + width).min(n);
-            let right = (i + 2 * width).min(n);
-            let mut l = left;
-            let mut r = mid;
-            let mut out = left;
-            while l < mid && r < right {
-                if nan_safe_less(&hits[r], &hits[l]) {
-                    buf[out] = hits[r].clone();
-                    r += 1;
-                } else {
-                    buf[out] = hits[l].clone();
-                    l += 1;
-                }
-                out += 1;
-            }
-            while l < mid {
-                buf[out] = hits[l].clone();
-                l += 1;
-                out += 1;
-            }
-            while r < right {
-                buf[out] = hits[r].clone();
-                r += 1;
-                out += 1;
-            }
-            i += 2 * width;
+    let mut block_size = 20usize;
+    let mut a = 0usize;
+    let mut b = block_size;
+    while b <= n {
+        go_insertion_sort_scored(hits, a, b);
+        a = b;
+        b += block_size;
+    }
+    go_insertion_sort_scored(hits, a, n);
+
+    while block_size < n {
+        a = 0;
+        b = 2 * block_size;
+        while b <= n {
+            go_sym_merge_scored(hits, a, a + block_size, b);
+            a = b;
+            b += 2 * block_size;
         }
-        hits.clone_from_slice(&buf);
-        width *= 2;
+        let m = a + block_size;
+        if m < n {
+            go_sym_merge_scored(hits, a, m, n);
+        }
+        block_size *= 2;
     }
 }
 
@@ -643,7 +723,8 @@ fn prepare_lexical_subset(
     Arc<QuerySelection>,
     Vec<isize>,
 )> {
-    if v.prefix_limit == 0 || !v.ready {
+    let pref_lim = v.prefix_limit();
+    if pref_lim == 0 || !v.ready {
         return None;
     }
     let mut order: Vec<usize> = (0..v.docs.len()).collect();
@@ -654,8 +735,8 @@ fn prepare_lexical_subset(
             .then_with(|| i.cmp(&j))
     });
     let mut positions = vec![-1isize; v.docs.len()];
-    let mut docs = Vec::with_capacity(v.prefix_limit);
-    for (pos, &original) in order[..v.prefix_limit].iter().enumerate() {
+    let mut docs = Vec::with_capacity(pref_lim);
+    for (pos, &original) in order[..pref_lim].iter().enumerate() {
         let r = &v.docs[original];
         positions[original] = pos as isize;
         docs.push(LexicalDoc::with_length(
@@ -663,7 +744,7 @@ fn prepare_lexical_subset(
             r.token_count.max(0) as usize,
         ));
     }
-    let mut tail = Vec::with_capacity(v.docs.len().saturating_sub(v.prefix_limit));
+    let mut tail = Vec::with_capacity(v.docs.len().saturating_sub(pref_lim));
     for (i, r) in v.docs.iter().enumerate() {
         if positions[i] < 0 {
             tail.push(r.clone());
@@ -881,7 +962,7 @@ impl Store {
     }
 
     fn save_lexical(&self, batch: &[(i64, String, i64)]) -> StoreResult<()> {
-        let mut conn = self.db.lock();
+        let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut docs_stmt =
@@ -1669,7 +1750,7 @@ mod tests {
             },
         ];
         let ranked = rank(hits, 10);
-        assert_eq!(ranked.len(), 4);
+        assert_eq!(ranked, vec!["b", "c", "a", "d"]);
         assert_eq!(rank(vec![Scored { id: "x".into(), score: 1.0 }], 0), Vec::<String>::new());
     }
 }

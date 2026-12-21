@@ -5,7 +5,7 @@ use crate::schema::{
 };
 use crate::timelines_ops::{match_request_digest, memory_size, project_timeline_memory};
 use crate::types::*;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
@@ -41,9 +41,22 @@ fn now_rfc3339_nano() -> String {
 }
 
 /// Formats UTC DateTime matching Go's `time.RFC3339Nano` (trims trailing fractional zeros,
-/// omits dot when nanoseconds == 0, uses `Z` suffix).
+/// omits dot when nanoseconds == 0, uses `Z` suffix, supports negative and >4-digit years).
 fn format_go_rfc3339_nano(dt: DateTime<Utc>) -> String {
-    let base = dt.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let year = dt.year();
+    let y_str = if year < 0 {
+        format!("-{:04}", -(year as i64))
+    } else {
+        format!("{year:04}")
+    };
+    let base = format!(
+        "{y_str}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    );
     let nanos = dt.timestamp_subsec_nanos();
     if nanos == 0 {
         format!("{base}Z")
@@ -55,9 +68,63 @@ fn format_go_rfc3339_nano(dt: DateTime<Utc>) -> String {
 }
 
 fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+    crate::types::parse_go_rfc3339_nano(s).map(|t| t.utc)
+}
+
+fn parse_archive_time(stamp: &str) -> StoreResult<DateTime<Utc>> {
+    if let Some(parsed) = crate::types::parse_go_rfc3339_nano(stamp) {
+        return Ok(parsed.utc);
+    }
+    let Some((date, clock)) = stamp.split_once('T') else {
+        return Err(StoreError::other("invalid archived timestamp"));
+    };
+    if date.len() < 10 || !date.is_char_boundary(date.len() - 6) {
+        return Err(StoreError::other("invalid archived timestamp"));
+    }
+    let year: i32 = date[..date.len() - 6]
+        .parse()
+        .map_err(|e| StoreError::other(format!("invalid archived timestamp: {e}")))?;
+    let tmpl_str = format!("2000{}T{clock}", &date[date.len() - 6..]);
+    let Some(tmpl) = crate::types::parse_go_rfc3339_nano(&tmpl_str) else {
+        return Err(StoreError::other("invalid archived timestamp"));
+    };
+    let tmpl_local = tmpl
+        .utc
+        .naive_utc()
+        .checked_add_signed(chrono::TimeDelta::seconds(tmpl.offset_secs as i64))
+        .ok_or_else(|| StoreError::other("invalid archived timestamp"))?;
+    let actual_year = year + (tmpl_local.year() - 2000);
+    let Some(nd) = NaiveDate::from_ymd_opt(actual_year, tmpl_local.month(), tmpl_local.day()) else {
+        return Err(StoreError::other("invalid archived timestamp"));
+    };
+    let nanos = tmpl_local.and_utc().timestamp_subsec_nanos();
+    let Some(local_ndt) = nd.and_hms_nano_opt(
+        tmpl_local.hour(),
+        tmpl_local.minute(),
+        tmpl_local.second(),
+        nanos,
+    ) else {
+        return Err(StoreError::other("invalid archived timestamp"));
+    };
+    let formatted = crate::types::GoRfc3339Time::format_local_parts(
+        actual_year,
+        tmpl_local.month(),
+        tmpl_local.day(),
+        tmpl_local.hour(),
+        tmpl_local.minute(),
+        tmpl_local.second(),
+        nanos,
+        tmpl.offset_secs,
+    );
+    if formatted != stamp {
+        return Err(StoreError::other("invalid archived timestamp"));
+    }
+    let Some(utc_ndt) =
+        local_ndt.checked_sub_signed(chrono::TimeDelta::seconds(tmpl.offset_secs as i64))
+    else {
+        return Err(StoreError::other("invalid archived timestamp"));
+    };
+    Ok(DateTime::from_naive_utc_and_offset(utc_ndt, Utc))
 }
 
 fn write_canonical_json_value(val: &JsonValue, out: &mut String) {
@@ -244,16 +311,10 @@ fn build_document(
     let day = at.format("%Y-%m-%d").to_string();
     let event_at = if req.at.is_empty() {
         format_go_rfc3339_nano(at)
+    } else if let Some(parsed) = crate::types::parse_go_rfc3339_nano(&req.at) {
+        parsed.format_rfc3339_nano()
     } else {
-        DateTime::parse_from_rfc3339(&req.at)
-            .map(|dt| {
-                if dt.offset().local_minus_utc() == 0 {
-                    format_go_rfc3339_nano(dt.with_timezone(&Utc))
-                } else {
-                    req.at.clone()
-                }
-            })
-            .unwrap_or_else(|_| format_go_rfc3339_nano(at))
+        format_go_rfc3339_nano(at)
     };
 
     let mut parent_data = BTreeMap::new();
@@ -341,7 +402,7 @@ fn put_document(
         }
     } else {
         for up in &upserts {
-            if let Ok(val) = serde_json::from_str::<RecordValue>(&up.record_json) {
+            if let Ok(val) = crate::types::decode_json_lenient::<RecordValue>(&up.record_json) {
                 ids.push(val.id);
             }
         }
@@ -371,7 +432,10 @@ pub fn write(store: &Store, mut req: WriteRequest) -> StoreResult<WriteResult> {
     let at = if req.at.is_empty() {
         Utc::now()
     } else {
-        parse_rfc3339_utc(&req.at).ok_or_else(|| StoreError::other("at must be RFC3339"))?
+        let parsed = crate::types::parse_go_rfc3339_nano(&req.at)
+            .ok_or_else(|| StoreError::other("at must be RFC3339"))?;
+        req.at = parsed.format_rfc3339_nano();
+        parsed.utc
     };
     let mut spans = Vec::new();
     let mut start = 0usize;
@@ -482,8 +546,21 @@ fn validate_conversation(req: &ConversationRequest) -> StoreResult<()> {
     Ok(())
 }
 
+fn is_go_zero_time(dt: &DateTime<Utc>) -> bool {
+    dt.year() == 1
+        && dt.month() == 1
+        && dt.day() == 1
+        && dt.hour() == 0
+        && dt.minute() == 0
+        && dt.second() == 0
+        && dt.nanosecond() == 0
+}
+
 fn conversation_start(req: &ConversationRequest) -> Option<DateTime<Utc>> {
-    req.messages.iter().find_map(|m| m.at)
+    req.messages
+        .iter()
+        .filter_map(|m| m.at)
+        .find(|dt| !is_go_zero_time(dt))
 }
 
 fn build_dialogue_lines(msgs: &[ConversationMessage], mut limit: usize) -> Vec<DialogueLine> {
@@ -689,14 +766,11 @@ pub fn conversation_archive(req: &ConversationRequest) -> StoreResult<String> {
 }
 
 pub fn decode_conversation_archive(content: &str) -> StoreResult<ConversationRequest> {
-    let orig: ConversationOriginal = serde_json::from_str(content)?;
+    let orig: ConversationOriginal = crate::types::decode_json_lenient(content)?;
     let mut msgs = Vec::with_capacity(orig.messages.len());
     for m in orig.messages {
         let at = match m.at {
-            Some(stamp) => Some(
-                parse_rfc3339_utc(&stamp)
-                    .ok_or_else(|| StoreError::other("invalid archived timestamp"))?,
-            ),
+            Some(stamp) => Some(parse_archive_time(&stamp)?),
             None => None,
         };
         msgs.push(ConversationMessage {
@@ -775,7 +849,7 @@ pub fn write_conversation(store: &Store, req: ConversationRequest) -> StoreResul
         extras.push(ext);
     }
     let (mut upserts, mut result) = build_document(&write_req, at, &parent, &spans, Some(&extras));
-    let mut archived: RecordValue = serde_json::from_str(&upserts[0].record_json)?;
+    let mut archived: RecordValue = crate::types::decode_json_lenient(&upserts[0].record_json)?;
     archived.content = original;
     archived.data.insert(
         "conversationFormat".to_string(),
@@ -869,22 +943,268 @@ fn split_leading_frontmatter(content: &str, max_bytes: usize) -> Option<(&str, u
     None
 }
 
-fn unquote_yaml_scalar(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"'))
-            || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        return t[1..t.len() - 1].trim().to_string();
-    }
-    if let Some(idx) = t.find(" #") {
-        return t[..idx].trim().to_string();
-    }
-    t.to_string()
+enum YamlFmVal {
+    Scalar(String),
+    Seq(Vec<String>),
+    Other,
 }
 
-fn parse_yaml_frontmatter_map(raw_yaml: &str) -> Option<BTreeMap<String, Vec<String>>> {
-    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+fn parse_yaml_double_quoted(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('"')?;
+    let mut out = String::with_capacity(rest.len());
+    let mut chars = rest.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '"' {
+            return Some((out, &rest[idx + 1..]));
+        }
+        if ch == '\\' {
+            let (_, esc) = chars.next()?;
+            match esc {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '0' => out.push('\0'),
+                'b' => out.push('\x08'),
+                'f' => out.push('\x0c'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        let (_, hc) = chars.next()?;
+                        hex.push(hc);
+                    }
+                    let cp = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(cp)?);
+                }
+                'U' => {
+                    let mut hex = String::with_capacity(8);
+                    for _ in 0..8 {
+                        let (_, hc) = chars.next()?;
+                        hex.push(hc);
+                    }
+                    let cp = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(cp)?);
+                }
+                _ => out.push(esc),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_yaml_single_quoted(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('\'')?;
+    let mut out = String::with_capacity(rest.len());
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                out.push('\'');
+                i += 2;
+                continue;
+            }
+            return Some((out, &rest[i + 1..]));
+        }
+        let ch = rest[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn is_yaml_comment_or_empty(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.starts_with('#')
+}
+
+/// Parses a YAML scalar token:
+/// - `None` indicates invalid YAML syntax (e.g. unclosed quotes/brackets) -> abort frontmatter
+/// - `Some(None)` indicates empty / `null` / `~`
+/// - `Some(Some(val))` indicates a valid trimmed scalar string
+fn parse_yaml_scalar_token(s: &str) -> Option<Option<String>> {
+    let t = s.trim();
+    if t.is_empty() || t.starts_with('#') {
+        return Some(None);
+    }
+    if t.starts_with('"') {
+        let (val, rem) = parse_yaml_double_quoted(t)?;
+        if !is_yaml_comment_or_empty(rem) {
+            return None;
+        }
+        return Some(Some(val.trim().to_string()));
+    }
+    if t.starts_with('\'') {
+        let (val, rem) = parse_yaml_single_quoted(t)?;
+        if !is_yaml_comment_or_empty(rem) {
+            return None;
+        }
+        return Some(Some(val.trim().to_string()));
+    }
+    if matches!(
+        t.as_bytes()[0],
+        b'[' | b']' | b'{' | b'}' | b'*' | b'&' | b'!' | b'|' | b'>' | b'%' | b'@' | b'`'
+    ) {
+        return None;
+    }
+    let plain = if let Some(idx) = t.find(" #") {
+        t[..idx].trim()
+    } else {
+        t
+    };
+    if plain.contains(": ") || plain.ends_with(':') {
+        return None;
+    }
+    if matches!(plain, "" | "null" | "Null" | "NULL" | "~") {
+        return Some(None);
+    }
+    Some(Some(plain.to_string()))
+}
+
+fn parse_yaml_flow_seq(s: &str) -> Option<Vec<String>> {
+    let rest = s.trim().strip_prefix('[')?;
+    let bytes = rest.as_bytes();
+    let mut items = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut depth_bracket = 1usize;
+    let mut depth_brace = 0usize;
+    let mut end_idx: Option<usize> = None;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let (_, after_q) = parse_yaml_double_quoted(&rest[i..])?;
+                i = rest.len() - after_q.len();
+                continue;
+            }
+            b'\'' => {
+                let (_, after_q) = parse_yaml_single_quoted(&rest[i..])?;
+                i = rest.len() - after_q.len();
+                continue;
+            }
+            b'[' => depth_bracket += 1,
+            b']' => {
+                depth_bracket -= 1;
+                if depth_bracket == 0 {
+                    if depth_brace != 0 {
+                        return None;
+                    }
+                    let seg = rest[seg_start..i].trim();
+                    if !seg.is_empty() {
+                        if let Some(val) = parse_yaml_scalar_token(seg)? {
+                            if !val.is_empty() {
+                                items.push(val);
+                            }
+                        }
+                    }
+                    end_idx = Some(i + 1);
+                    break;
+                }
+            }
+            b'{' => depth_brace += 1,
+            b'}' => {
+                if depth_brace == 0 {
+                    return None;
+                }
+                depth_brace -= 1;
+            }
+            b',' if depth_bracket == 1 && depth_brace == 0 => {
+                let seg = rest[seg_start..i].trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                if let Some(val) = parse_yaml_scalar_token(seg)? {
+                    if !val.is_empty() {
+                        items.push(val);
+                    }
+                }
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+        let ch = rest[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+
+    let after_close = &rest[end_idx?..];
+    if !is_yaml_comment_or_empty(after_close) {
+        return None;
+    }
+    Some(items)
+}
+
+fn validate_yaml_flow_map(s: &str) -> bool {
+    let Some(rest) = s.trim().strip_prefix('{') else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let Some((_, after_q)) = parse_yaml_double_quoted(&rest[i..]) else {
+                    return false;
+                };
+                i = rest.len() - after_q.len();
+                continue;
+            }
+            b'\'' => {
+                let Some((_, after_q)) = parse_yaml_single_quoted(&rest[i..]) else {
+                    return false;
+                };
+                i = rest.len() - after_q.len();
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return is_yaml_comment_or_empty(&rest[i + 1..]);
+                }
+            }
+            _ => {}
+        }
+        let Some(ch) = rest[i..].chars().next() else {
+            return false;
+        };
+        i += ch.len_utf8();
+    }
+    false
+}
+
+fn parse_yaml_key(k_raw: &str) -> Option<String> {
+    let t = k_raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.starts_with('"') {
+        let (k, rem) = parse_yaml_double_quoted(t)?;
+        if !rem.trim().is_empty() || k.is_empty() {
+            return None;
+        }
+        return Some(k);
+    }
+    if t.starts_with('\'') {
+        let (k, rem) = parse_yaml_single_quoted(t)?;
+        if !rem.trim().is_empty() || k.is_empty() {
+            return None;
+        }
+        return Some(k);
+    }
+    if t.starts_with(['[', '{', '-', '?', ':', '#', '*', '&', '!']) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn parse_yaml_frontmatter_map(raw_yaml: &str) -> Option<BTreeMap<String, YamlFmVal>> {
+    let mut map: BTreeMap<String, YamlFmVal> = BTreeMap::new();
     let mut current_list_key: Option<String> = None;
     let mut saw_mapping = false;
 
@@ -895,43 +1215,85 @@ fn parse_yaml_frontmatter_map(raw_yaml: &str) -> Option<BTreeMap<String, Vec<Str
             continue;
         }
         let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-        if let Some(rest) = trimmed.strip_prefix("- ") {
-            if let Some(k) = &current_list_key {
-                let item = unquote_yaml_scalar(rest);
-                if !item.is_empty() {
-                    map.entry(k.clone()).or_default().push(item);
+        if trimmed == "-" || trimmed.starts_with("- ") {
+            let Some(k) = &current_list_key else {
+                return None;
+            };
+            let rest = trimmed.strip_prefix('-').unwrap_or("").trim();
+            if rest.starts_with('[') || rest.starts_with('{') {
+                if rest.starts_with('[') {
+                    let _ = parse_yaml_flow_seq(rest)?;
+                } else if !validate_yaml_flow_map(rest) {
+                    return None;
                 }
                 continue;
             }
-            return None;
+            if let Some(item) = parse_yaml_scalar_token(rest)? {
+                if !item.is_empty() {
+                    if let Some(YamlFmVal::Seq(items)) = map.get_mut(k) {
+                        items.push(item);
+                    }
+                }
+            }
+            continue;
         }
-        if indent == 0 {
-            let Some((k_raw, v_raw)) = line.split_once(':') else {
+        if indent > 0 {
+            let Some((sub_k, sub_v)) = trimmed.split_once(':') else {
                 return None;
             };
-            let key = k_raw.trim().to_string();
-            if key.is_empty() {
+            let _ = parse_yaml_key(sub_k)?;
+            if !sub_v.is_empty() && !sub_v.starts_with([' ', '\t']) {
                 return None;
             }
-            saw_mapping = true;
-            let val_trimmed = v_raw.trim();
-            if val_trimmed.is_empty() {
-                current_list_key = Some(key.clone());
-                map.entry(key).or_default();
-            } else if val_trimmed.starts_with('[') && val_trimmed.ends_with(']') {
-                current_list_key = None;
-                let inner = &val_trimmed[1..val_trimmed.len() - 1];
-                let items: Vec<String> = inner
-                    .split(',')
-                    .map(unquote_yaml_scalar)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                map.insert(key, items);
-            } else {
-                current_list_key = None;
-                let scalar = unquote_yaml_scalar(val_trimmed);
-                if !scalar.is_empty() && scalar != "null" && scalar != "~" {
-                    map.insert(key, vec![scalar]);
+            let sub_vt = sub_v.trim();
+            if !sub_vt.is_empty() && !sub_vt.starts_with('#') {
+                if sub_vt.starts_with('[') {
+                    let _ = parse_yaml_flow_seq(sub_vt)?;
+                } else if sub_vt.starts_with('{') {
+                    if !validate_yaml_flow_map(sub_vt) {
+                        return None;
+                    }
+                } else {
+                    let _ = parse_yaml_scalar_token(sub_vt)?;
+                }
+            }
+            if let Some(prev_k) = current_list_key.take() {
+                if matches!(map.get(&prev_k), Some(YamlFmVal::Seq(v)) if v.is_empty()) {
+                    map.insert(prev_k, YamlFmVal::Other);
+                }
+            }
+            continue;
+        }
+        let Some((k_raw, v_raw)) = line.split_once(':') else {
+            return None;
+        };
+        if !v_raw.is_empty() && !v_raw.starts_with([' ', '\t']) {
+            return None;
+        }
+        let key = parse_yaml_key(k_raw)?;
+        saw_mapping = true;
+        let val_trimmed = v_raw.trim();
+        if val_trimmed.is_empty() || val_trimmed.starts_with('#') {
+            current_list_key = Some(key.clone());
+            map.insert(key, YamlFmVal::Seq(Vec::new()));
+        } else if val_trimmed.starts_with('[') {
+            current_list_key = None;
+            let items = parse_yaml_flow_seq(val_trimmed)?;
+            map.insert(key, YamlFmVal::Seq(items));
+        } else if val_trimmed.starts_with('{') {
+            current_list_key = None;
+            if !validate_yaml_flow_map(val_trimmed) {
+                return None;
+            }
+            map.insert(key, YamlFmVal::Other);
+        } else {
+            current_list_key = None;
+            match parse_yaml_scalar_token(val_trimmed)? {
+                Some(scalar) => {
+                    map.insert(key, YamlFmVal::Scalar(scalar));
+                }
+                None => {
+                    map.insert(key, YamlFmVal::Other);
                 }
             }
         }
@@ -971,76 +1333,116 @@ fn parse_frontmatter_iso(s: &str) -> String {
     String::new()
 }
 
-fn apply_internal_frontmatter(insp: &mut MarkdownInspection, fm: &BTreeMap<String, Vec<String>>) {
+fn fm_scalar_str(val: &YamlFmVal) -> Option<&str> {
+    match val {
+        YamlFmVal::Scalar(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fm_string_slice(val: &YamlFmVal, split_commas: bool) -> Vec<String> {
+    match val {
+        YamlFmVal::Scalar(s) => {
+            if split_commas && s.contains(',') {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            } else {
+                let t = s.trim();
+                if t.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![t.to_string()]
+                }
+            }
+        }
+        YamlFmVal::Seq(items) => items
+            .iter()
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect(),
+        YamlFmVal::Other => Vec::new(),
+    }
+}
+
+fn apply_internal_frontmatter(insp: &mut MarkdownInspection, fm: &BTreeMap<String, YamlFmVal>) {
     let mut date_cand = String::new();
     let mut created_cand = String::new();
     let mut updated_cand = String::new();
     let mut raw_lexical: Vec<String> = Vec::new();
 
-    for (key, vals) in fm {
-        if vals.is_empty() {
-            continue;
-        }
+    for (key, val) in fm {
         match key.trim().to_ascii_lowercase().as_str() {
             "title" => {
-                let s = clean_single_line(&vals[0], 512);
-                if !s.is_empty() {
-                    insp.fm_title = s;
+                if let Some(raw_s) = fm_scalar_str(val) {
+                    let s = clean_single_line(raw_s, 512);
+                    if !s.is_empty() {
+                        insp.fm_title = s;
+                    }
                 }
             }
             "eventat" | "event_at" => {
-                let ts = parse_frontmatter_iso(&vals[0]);
-                if !ts.is_empty() {
-                    insp.fm_event_at = ts;
+                if let Some(raw_s) = fm_scalar_str(val) {
+                    let ts = parse_frontmatter_iso(raw_s);
+                    if !ts.is_empty() {
+                        insp.fm_event_at = ts;
+                    }
                 }
             }
             "date" => {
-                let ts = parse_frontmatter_iso(&vals[0]);
-                if !ts.is_empty() {
-                    date_cand = ts;
+                if let Some(raw_s) = fm_scalar_str(val) {
+                    let ts = parse_frontmatter_iso(raw_s);
+                    if !ts.is_empty() {
+                        date_cand = ts;
+                    }
                 }
             }
             "created" | "created_at" | "createdat" => {
-                let ts = parse_frontmatter_iso(&vals[0]);
-                if !ts.is_empty() {
-                    created_cand = ts;
+                if let Some(raw_s) = fm_scalar_str(val) {
+                    let ts = parse_frontmatter_iso(raw_s);
+                    if !ts.is_empty() {
+                        created_cand = ts;
+                    }
                 }
             }
             "updated" | "updated_at" | "updatedat" => {
-                let ts = parse_frontmatter_iso(&vals[0]);
-                if !ts.is_empty() {
-                    updated_cand = ts;
+                if let Some(raw_s) = fm_scalar_str(val) {
+                    let ts = parse_frontmatter_iso(raw_s);
+                    if !ts.is_empty() {
+                        updated_cand = ts;
+                    }
                 }
             }
             "supersedes" | "replaces" => {
-                for s in vals {
-                    let clean = clean_single_line(s, 512);
+                for s in fm_string_slice(val, false) {
+                    let clean = clean_single_line(&s, 512);
                     if !clean.is_empty() {
                         insp.fm_supersedes.push(clean);
                     }
                 }
             }
             "aliases" | "alias" => {
-                for s in vals {
-                    let clean = clean_single_line(s, 128);
+                for s in fm_string_slice(val, false) {
+                    let clean = clean_single_line(&s, 128);
                     if !clean.is_empty() {
                         raw_lexical.insert(0, clean);
                     }
                 }
             }
             "tags" | "tag" => {
-                for s in vals {
-                    let parts: Vec<&str> = if vals.len() == 1 && s.contains(',') {
-                        s.split(',').collect()
-                    } else {
-                        vec![s.as_str()]
-                    };
-                    for p in parts {
-                        let stripped = p.trim().trim_start_matches('#');
-                        let clean = clean_single_line(stripped, 96);
-                        if !clean.is_empty() {
-                            raw_lexical.push(clean);
-                        }
+                for s in fm_string_slice(val, true) {
+                    let stripped = s.strip_prefix('#').unwrap_or(&s);
+                    let clean = clean_single_line(stripped, 96);
+                    if !clean.is_empty() {
+                        raw_lexical.push(clean);
                     }
                 }
             }
@@ -1061,7 +1463,7 @@ fn apply_internal_frontmatter(insp: &mut MarkdownInspection, fm: &BTreeMap<Strin
     if !raw_lexical.is_empty() {
         let mut seen = HashSet::new();
         for term in raw_lexical {
-            if seen.insert(term.to_lowercase()) {
+            if seen.insert(crate::types::go_strings_to_lower(&term)) {
                 insp.lexical_terms.push(term);
                 if insp.lexical_terms.len() == 10 {
                     break;
@@ -2221,7 +2623,7 @@ impl Store {
         let mut want_parent_set = HashSet::new();
         let mut want_parents = Vec::new();
         for raw in snapshot.records {
-            let Ok(val) = serde_json::from_str::<RecordValue>(&raw) else {
+            let Ok(val) = crate::types::decode_json_lenient::<RecordValue>(&raw) else {
                 continue;
             };
             if matches!(
@@ -2240,23 +2642,49 @@ impl Store {
             decoded.push((raw, val));
         }
 
-        let mut parents: HashMap<String, (RecordValue, Reference, String)> = HashMap::new();
+        let decode_parent_proof =
+            |p_raw: &str| -> Result<(RecordValue, Reference, String), String> {
+                let pval: RecordValue = crate::types::decode_json_lenient(p_raw)
+                    .map_err(|_| "invalid original document JSON".to_string())?;
+                if pval.kind != "memory-document" {
+                    return Err("memory record does not match its original document".to_string());
+                }
+                let proj = document_projection(&pval).map_err(|e| e.to_string())?;
+                let pref = make_reference(&pval.id, p_raw);
+                Ok((pval, pref, proj))
+            };
+
+        let mut parents: HashMap<String, Result<(RecordValue, Reference, String), String>> =
+            HashMap::new();
         if !want_parents.is_empty() {
             let parent_snap = self.get(GetRequest {
                 revision: revision.to_string(),
                 ids: Some(want_parents),
             })?;
             for p_raw in parent_snap.records {
-                if let Ok(pval) = serde_json::from_str::<RecordValue>(&p_raw) {
-                    if pval.kind == "memory-document" {
-                        if let Ok(proj) = document_projection(&pval) {
-                            let pref = make_reference(&pval.id, &p_raw);
-                            parents.insert(pval.id.clone(), (pval, pref, proj));
-                        }
+                if let Ok(pval) = crate::types::decode_json_lenient::<RecordValue>(&p_raw) {
+                    if !pval.id.is_empty() {
+                        let id = pval.id.clone();
+                        parents.insert(id, decode_parent_proof(&p_raw));
                     }
                 }
             }
         }
+
+        let parse_exact_usize = |v: Option<&JsonValue>| -> Option<usize> {
+            let val = v?;
+            if let Some(u) = val.as_u64() {
+                usize::try_from(u).ok()
+            } else if let Some(f) = val.as_f64() {
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (usize::MAX as f64) {
+                    Some(f as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
 
         let mut out = Vec::with_capacity(decoded.len());
         for (raw, rec) in decoded {
@@ -2267,19 +2695,39 @@ impl Store {
                     .get("documentID")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let Some((pval, pref, proj)) = parents.get(doc_id) else {
+                if doc_id.is_empty() {
                     return Err(StoreError::other(
                         "memory record does not match its original document",
                     ));
+                }
+                if !parents.contains_key(doc_id) {
+                    let single = self.get(GetRequest {
+                        revision: revision.to_string(),
+                        ids: Some(vec![doc_id.to_string()]),
+                    })?;
+                    let res = if single.records.len() != 1 {
+                        Err("memory record does not match its original document".to_string())
+                    } else {
+                        decode_parent_proof(&single.records[0])
+                    };
+                    parents.insert(doc_id.to_string(), res);
+                }
+                let (pval, pref, proj) = match parents.get(doc_id) {
+                    Some(Ok(triple)) => triple,
+                    Some(Err(msg)) => return Err(StoreError::other(msg.clone())),
+                    None => {
+                        return Err(StoreError::other(
+                            "memory record does not match its original document",
+                        ))
+                    }
                 };
-                let start = rec.data.get("start").and_then(|v| v.as_u64());
-                let end = rec.data.get("end").and_then(|v| v.as_u64());
+                let start = parse_exact_usize(rec.data.get("start"));
+                let end = parse_exact_usize(rec.data.get("end"));
                 let (Some(s), Some(e)) = (start, end) else {
                     return Err(StoreError::other(
                         "memory record does not match its original document",
                     ));
                 };
-                let (s, e) = (s as usize, e as usize);
                 if e < s
                     || e > proj.len()
                     || proj.get(s..e) != Some(rec.content.as_str())
@@ -2486,7 +2934,7 @@ impl Store {
                 ids: Some(batch.to_vec()),
             })?;
             for raw in snap.records {
-                let Ok(val) = serde_json::from_str::<RecordValue>(&raw) else {
+                let Ok(val) = crate::types::decode_json_lenient::<RecordValue>(&raw) else {
                     continue;
                 };
                 if val.id.is_empty() {
@@ -2592,7 +3040,7 @@ impl Store {
         }
         ids.sort();
 
-        let mut conn = self.db.lock();
+        let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut stored: HashMap<String, String> = HashMap::new();
         {
@@ -2642,11 +3090,11 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn source_at(
+    pub(crate) fn source_at_opt(
         &self,
         revision: &str,
         id: &str,
-    ) -> StoreResult<(SourceState, RecordValue, String)> {
+    ) -> StoreResult<(Option<(SourceState, RecordValue)>, String)> {
         if !valid_source_id(id) {
             return Err(StoreError::source_invalid());
         }
@@ -2655,12 +3103,24 @@ impl Store {
             ids: Some(vec![source_identity("source", id, "")]),
         })?;
         if snap.records.len() != 1 {
-            return Err(StoreError::SourceNotFound);
+            return Ok((None, snap.revision));
         }
-        let value: RecordValue =
-            serde_json::from_str(&snap.records[0]).map_err(|_| StoreError::source_invalid())?;
+        let value: RecordValue = crate::types::decode_json_lenient(&snap.records[0])
+            .map_err(|_| StoreError::source_invalid())?;
         let state = decode_source(&value)?;
-        Ok((state, value, snap.revision))
+        Ok((Some((state, value)), snap.revision))
+    }
+
+    pub(crate) fn source_at(
+        &self,
+        revision: &str,
+        id: &str,
+    ) -> StoreResult<(SourceState, RecordValue, String)> {
+        let (opt, rev) = self.source_at_opt(revision, id)?;
+        let Some((state, value)) = opt else {
+            return Err(StoreError::SourceNotFound);
+        };
+        Ok((state, value, rev))
     }
 
     pub fn source_kinds(&self, ids: &[String]) -> StoreResult<HashMap<String, String>> {
@@ -2683,7 +3143,7 @@ impl Store {
             ids: Some(rec_ids),
         })?;
         for raw in snap.records {
-            if let Ok(val) = serde_json::from_str::<RecordValue>(&raw) {
+            if let Ok(val) = crate::types::decode_json_lenient::<RecordValue>(&raw) {
                 if let Ok(st) = decode_source(&val) {
                     if !st.spec.id.is_empty() {
                         out.insert(st.spec.id, st.spec.kind);
@@ -2712,8 +3172,8 @@ impl Store {
             let mut rows = stmt.query(params![rev, kind])?;
             while let Some(row) = rows.next()? {
                 let raw: String = row.get(0)?;
-                let val: RecordValue =
-                    serde_json::from_str(&raw).map_err(|_| StoreError::source_invalid())?;
+                let val: RecordValue = crate::types::decode_json_lenient(&raw)
+                    .map_err(|_| StoreError::source_invalid())?;
                 out.push(val);
             }
         } else {
@@ -2722,8 +3182,8 @@ impl Store {
             let mut rows = stmt.query(params![rev, kind, source])?;
             while let Some(row) = rows.next()? {
                 let raw: String = row.get(0)?;
-                let val: RecordValue =
-                    serde_json::from_str(&raw).map_err(|_| StoreError::source_invalid())?;
+                let val: RecordValue = crate::types::decode_json_lenient(&raw)
+                    .map_err(|_| StoreError::source_invalid())?;
                 out.push(val);
             }
         }
@@ -3419,17 +3879,29 @@ impl Store {
             return Err(StoreError::source_invalid());
         }
         let (_, _, revision) = self.source_at("", source)?;
-        let (_, values) = self.source_values(&revision, "memory-document", source)?;
-        let mut by_id: Vec<(String, RecordValue)> = values
-            .into_iter()
-            .map(|v| (v.id.clone(), v))
-            .collect();
-        by_id.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut input = JsonMap::new();
+        input.insert(
+            "kind".to_string(),
+            JsonValue::String("memory-document".to_string()),
+        );
+        input.insert("archived".to_string(), JsonValue::Bool(true));
+        input.insert("recent".to_string(), JsonValue::Bool(false));
+        let qr = self.query(QueryRequest {
+            revision: revision.clone(),
+            input,
+            scope: Scope {
+                source_ids: vec![source.to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        let mut ids = qr.ids;
+        ids.sort();
 
-        let start = if after.is_empty() {
+        let mut start = if after.is_empty() {
             0
         } else {
-            let Some(pos) = by_id.iter().position(|(id, _)| id == after) else {
+            let Some(pos) = ids.iter().position(|id| id == after) else {
                 return Err(StoreError::SourceConflict);
             };
             pos + 1
@@ -3437,24 +3909,30 @@ impl Store {
 
         let mut out = SourceDocumentList {
             documents: Vec::new(),
-            revision,
+            revision: revision.clone(),
             next: String::new(),
         };
-        let mut idx = start;
-        while idx < by_id.len() && out.documents.len() < limit {
-            let (rec_id, val) = &by_id[idx];
-            idx += 1;
-            if val.data.get("deleted") == Some(&JsonValue::Bool(true)) {
-                continue;
+        while start < ids.len() && out.documents.len() < limit {
+            let end = ids.len().min(start + limit - out.documents.len());
+            let snap = self.get(GetRequest {
+                revision: revision.clone(),
+                ids: Some(ids[start..end].to_vec()),
+            })?;
+            for raw in snap.records {
+                let val: RecordValue = crate::types::decode_json_lenient(&raw)
+                    .map_err(|_| StoreError::source_invalid())?;
+                if val.data.get("deleted") == Some(&JsonValue::Bool(true)) {
+                    continue;
+                }
+                let mut doc = document_of(&val);
+                doc.content.clear();
+                doc.records.clear();
+                out.documents.push(doc);
             }
-            let mut doc = document_of(val);
-            doc.content.clear();
-            doc.records.clear();
-            out.documents.push(doc);
-            if out.documents.len() == limit && idx < by_id.len() {
-                out.next = rec_id.clone();
-                break;
-            }
+            start = end;
+        }
+        if start < ids.len() {
+            out.next = ids[start - 1].clone();
         }
         Ok(out)
     }
@@ -3480,8 +3958,8 @@ impl Store {
                 return Err(StoreError::SourceConflict);
             }
             for raw in snap.records {
-                let val: JsonValue =
-                    serde_json::from_str(&raw).map_err(|_| StoreError::SourceConflict)?;
+                let val: JsonValue = crate::types::decode_json_lenient(&raw)
+                    .map_err(|_| StoreError::SourceConflict)?;
                 let Some(id) = val.get("id").and_then(|v| v.as_str()) else {
                     return Err(StoreError::SourceConflict);
                 };
@@ -3502,7 +3980,7 @@ impl Store {
                 return Err(StoreError::SourceConflict);
             }
             let mut child: RecordValue =
-                serde_json::from_str(raw).map_err(|_| StoreError::SourceConflict)?;
+                crate::types::decode_json_lenient(raw).map_err(|_| StoreError::SourceConflict)?;
             if !matching_session_chunk(&parent, &child) {
                 return Err(StoreError::SourceConflict);
             }
@@ -3814,9 +4292,9 @@ impl Store {
             return Err(StoreError::source_invalid());
         }
         let mut auto_source_upsert: Option<Upsert> = None;
-        let (source, source_val, revision_hash) = match self.source_at("", &req.source_id) {
-            Ok(triple) => triple,
-            Err(StoreError::SourceNotFound) if req.auto_create_source.is_some() => {
+        let (source, source_val, revision_hash) = match self.source_at_opt("", &req.source_id)? {
+            (Some((st, sv)), rev) => (st, sv, rev),
+            (None, rev) if req.auto_create_source.is_some() => {
                 let mut auto_spec = req.auto_create_source.clone().expect("checked");
                 if auto_spec.id.is_empty() {
                     auto_spec.id = req.source_id.clone();
@@ -3831,9 +4309,9 @@ impl Store {
                 };
                 let sv = source_value(&st);
                 auto_source_upsert = Some(encode_record(&sv, ""));
-                (st, sv, self.current_revision()?)
+                (st, sv, rev)
             }
-            Err(e) => return Err(e),
+            (None, _) => return Err(StoreError::SourceNotFound),
         };
 
         let mut seen = HashSet::with_capacity(req.upserts.len() + req.deletes.len());
@@ -4120,7 +4598,7 @@ impl Store {
                     let rconn = pool.acquire()?;
                     check_operation_conflict_for_receipt(&rconn, spec)?;
                 } else {
-                    let wconn = wdb.lock();
+                    let wconn = wdb.lock_conn()?;
                     check_operation_conflict_for_receipt(&wconn, spec)?;
                 }
             }
@@ -4142,12 +4620,12 @@ impl Store {
                     let rconn = pool.acquire()?;
                     check_operation_conflict_for_receipt(&rconn, spec)?;
                 } else {
-                    let wconn = wdb.lock();
+                    let wconn = wdb.lock_conn()?;
                     check_operation_conflict_for_receipt(&wconn, spec)?;
                 }
             }
         }
-        let mut conn = self.db.lock();
+        let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (rec, replayed) = insert_write_receipt_tx(&tx, spec, revision)?;
         if !replayed {
@@ -4174,7 +4652,7 @@ impl Store {
         if rec.created_at.is_empty() {
             rec.created_at = now_rfc3339_nano();
         }
-        let conn = self.db.lock();
+        let conn = self.db.lock_conn()?;
         conn.execute(
             "INSERT INTO write_receipts(receipt_id, op_id, action, source_id, request_digest, revision, response_json, created_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -4283,7 +4761,7 @@ impl Store {
         let (source, _, rev_hash) = self.source_at("", source_id)?;
 
         let mut res = {
-            let mut conn = self.db.lock();
+            let mut conn = self.db.lock_conn()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let cur: StreamState = tx
                 .query_row(
@@ -4313,10 +4791,16 @@ impl Store {
                 && cur.committed_bytes > 0
                 && req.expected_prefix_digest != cur.prefix_digest
             {
-                return Err(StoreError::StreamPrefixMismatch);
+                return Err(StoreError::StreamPrefixMismatch(format!(
+                    ": expected prefix {}, got {}",
+                    req.expected_prefix_digest, cur.prefix_digest
+                )));
             }
             if req.expected_bytes != cur.committed_bytes {
-                return Err(StoreError::StreamOffsetMismatch);
+                return Err(StoreError::StreamOffsetMismatch(format!(
+                    ": expected byte offset {}, committed {}",
+                    req.expected_bytes, cur.committed_bytes
+                )));
             }
 
             let next_seq = cur.next_seq + 1;
@@ -4457,7 +4941,7 @@ impl Store {
         let now = now_rfc3339_nano();
 
         if !revoke_id.is_empty() {
-            let mut conn = self.db.lock();
+            let mut conn = self.db.lock_conn()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let row: Option<(String, String, i64, String)> = tx
                 .query_row(
@@ -4617,7 +5101,7 @@ impl Store {
             }
         }
 
-        let mut conn = self.db.lock();
+        let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !supersedes_id.is_empty() {
             tx.execute(

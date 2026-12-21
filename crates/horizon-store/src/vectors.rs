@@ -391,7 +391,7 @@ impl Store {
         cfg: &EmbeddingConfig,
         prefix: &str,
     ) -> StoreResult<()> {
-        let mut conn = self.db.lock();
+        let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut stmt = tx.prepare("INSERT OR IGNORE INTO embeddings VALUES(?1,?2,?3,?4)")?;

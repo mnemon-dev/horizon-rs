@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub fn view_handle<T: Serialize>(kind: &str, value: &T) -> String {
-    let raw = serde_json::to_string(value).unwrap_or_default();
+    let raw = horizon_store::go_json_marshal(value).unwrap_or_default();
     let hash = make_reference(kind, &raw).hash;
     format!("{kind}:{}", &hash[..24])
 }
@@ -750,7 +750,7 @@ pub fn build_dependency_manifest(
         #[serde(rename = "members", skip_serializing_if = "slice_is_empty")]
         members: &'a [DependencyMember],
     }
-    let mat_json = serde_json::to_string(&MatPayload {
+    let mat_json = horizon_store::go_json_marshal(&MatPayload {
         raw_rev: &man.raw_revision,
         members: &man.members,
     })?;
@@ -960,7 +960,7 @@ fn populate_delivery_digest(page: &mut ViewPage, req: &ReadViewRequest, version:
             #[serde(rename = "d", skip_serializing_if = "slice_is_empty")]
             deltas: &'a [MandatoryDelta],
         }
-        let digest_input = serde_json::to_string(&DigestInput {
+        let digest_input = horizon_store::go_json_marshal(&DigestInput {
             ver: version,
             text: &page.text,
             deltas: &page.mandatory_deltas,
@@ -1210,7 +1210,8 @@ impl ViewStore {
         if !req.cursor.is_empty() {
             parse_byte_cursor(&req.cursor)?;
         }
-        if !horizon_safety::view_string(&req.id, 128)
+        if req.offset == horizon_store::NEG_USIZE_SENTINEL
+            || !horizon_safety::view_string(&req.id, 128)
             || req.node.len() > 256
             || req.consumer_id.len() > 256
             || req.window_id.len() > 256
@@ -1232,8 +1233,9 @@ impl ViewStore {
         let sk = scope_key(s.spec.scope.clone());
 
         let decode_version_record = |vv: ViewVersionRecord| -> ViewResult<ViewState> {
-            let hist_spec: ViewSpec = serde_json::from_str(&vv.spec_json)?;
-            let hist_snap: ViewSearchSnapshot = serde_json::from_str(&vv.snapshot_json)?;
+            let hist_spec: ViewSpec = horizon_store::decode_json_lenient(&vv.spec_json)?;
+            let hist_snap: ViewSearchSnapshot =
+                horizon_store::decode_json_lenient(&vv.snapshot_json)?;
             Ok(ViewState {
                 spec: hist_spec,
                 spec_version: vv.spec_version,
@@ -1788,7 +1790,7 @@ impl ViewStore {
                 return Ok(staged.view);
             }
             cached_built = staged.state.search.clone();
-            let mut conn = self.db.lock();
+            let mut conn = self.db.lock_conn()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             match staged.commit_publish_tx(&tx, "", 0) {
                 Ok(rv) => {
@@ -1915,17 +1917,17 @@ impl ViewStore {
     }
 
     fn finalize_staged_view(&self, s: ViewState, prev_token: String) -> ViewResult<StagedView> {
-        let state_json = serde_json::to_string(&s)?;
+        let state_json = horizon_store::go_json_marshal(&s)?;
         if state_json.len() > view_state_limit(&s) {
             return Err(ViewError::Invalid);
         }
         let token = make_reference("view", &state_json).hash;
-        let spec_json = serde_json::to_string(&s.spec)?;
+        let spec_json = horizon_store::go_json_marshal(&s.spec)?;
         let snap_ref = s.search.as_ref().expect("search set");
-        let snapshot_json = serde_json::to_string(snap_ref)?;
+        let snapshot_json = horizon_store::go_json_marshal(snap_ref)?;
         let manifest =
             build_dependency_manifest(&self.raw, &self.directory, &s.spec, Some(snap_ref))?;
-        let manifest_json = serde_json::to_string(&manifest)?;
+        let manifest_json = horizon_store::go_json_marshal(&manifest)?;
         let result_version = view_handle("search", &snap_ref.items);
         let view = s.registered(&token);
         let generation = s.serial;

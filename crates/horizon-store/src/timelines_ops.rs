@@ -1,7 +1,7 @@
 use crate::error::{StoreError, StoreResult};
 use crate::schema::{make_reference, scope_key, Overlay, Store};
 use crate::types::*;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
@@ -34,24 +34,15 @@ pub fn empty_timeline_state() -> TimelineState {
     }
 }
 
-fn parse_go_rfc3339_nano(s: &str) -> Option<DateTime<chrono::FixedOffset>> {
-    // Go's time.RFC3339Nano requires uppercase 'T' separator and uppercase 'Z' or numeric offset.
-    let bytes = s.as_bytes();
-    if bytes.len() < 20 || bytes.get(10) != Some(&b'T') {
-        return None;
-    }
-    if bytes.last() == Some(&b'z') {
-        return None;
-    }
-    DateTime::parse_from_rfc3339(s).ok()
-}
-
 pub fn compare_event_at(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
-    match (parse_go_rfc3339_nano(a), parse_go_rfc3339_nano(b)) {
-        (Some(x), Some(y)) => x.cmp(&y),
+    match (
+        crate::types::parse_go_rfc3339_nano(a),
+        crate::types::parse_go_rfc3339_nano(b),
+    ) {
+        (Some(x), Some(y)) => x.utc.cmp(&y.utc),
         (Some(_), None) => Ordering::Greater,
         (None, Some(_)) => Ordering::Less,
         (None, None) => a.cmp(b),
@@ -92,7 +83,7 @@ impl FactValue {
             if let Some(rest) = s.strip_suffix(close) {
                 if let Some(i) = rest.rfind(open) {
                     if i > 0 {
-                        let tag = rest[i + open.len()..].trim().to_lowercase();
+                        let tag = crate::types::go_strings_to_lower(rest[i + open.len()..].trim());
                         if matches!(
                             tag.as_str(),
                             "已作废"
@@ -205,8 +196,8 @@ fn legacy_composite_restatement(prev_val: &str, next_val: &str) -> bool {
     if p.is_empty() || n.is_empty() {
         return false;
     }
-    let p_lower = p.to_lowercase();
-    let n_lower = n.to_lowercase();
+    let p_lower = crate::types::go_strings_to_lower(p);
+    let n_lower = crate::types::go_strings_to_lower(n);
     if p_lower == n_lower {
         return false;
     }
@@ -367,18 +358,7 @@ where
 /// (including `\u003c`, `\u003e`, `\u0026`, `\u2028`, `\u2029`) and returns the
 /// first 16 bytes (32 hex chars) of its SHA-256 digest.
 fn short_identity(parts: &[&str]) -> String {
-    let raw = serde_json::to_string(parts).unwrap_or_else(|_| "[]".to_string());
-    let mut go_json = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '<' => go_json.push_str("\\u003c"),
-            '>' => go_json.push_str("\\u003e"),
-            '&' => go_json.push_str("\\u0026"),
-            '\u{2028}' => go_json.push_str("\\u2028"),
-            '\u{2029}' => go_json.push_str("\\u2029"),
-            _ => go_json.push(ch),
-        }
-    }
+    let go_json = crate::types::go_json_marshal(&parts).unwrap_or_else(|_| "[]".to_string());
     let h = Sha256::digest(go_json.as_bytes());
     hex::encode(&h[..16])
 }
@@ -803,9 +783,9 @@ pub fn project_timeline_memory(
         if visible_references(&e.records, allowed) {
             out.events.push(e.clone());
             threads.insert(e.thread.clone(), true);
-            titles
-                .entry(e.thread.clone())
-                .or_insert_with(|| horizon_safety::author_excerpt(&e.text, 160));
+            if titles.get(&e.thread).is_none_or(|t| t.is_empty()) {
+                titles.insert(e.thread.clone(), horizon_safety::author_excerpt(&e.text, 160));
+            }
         } else {
             partial.insert(e.thread.clone(), true);
         }
@@ -1363,11 +1343,8 @@ fn insert_hz_facts_chronologically_tx(
 }
 
 fn stable_hz_directive_id(ws_id: &str, text: &str) -> String {
-    let norm = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = crate::types::go_strings_to_lower(&joined);
     let mut hasher = Sha256::new();
     hasher.update(ws_id.as_bytes());
     hasher.update([0u8]);
@@ -1661,7 +1638,7 @@ pub(crate) fn backfill_hz_directives_from_timelines_tx(tx: &Transaction<'_>) -> 
     let origin_time_by_ref = load_hz_origin_time_by_ref_tx(tx);
     let now = now_rfc3339_nano();
     for (raw_scope, payload) in items {
-        let Ok(state) = serde_json::from_str::<TimelineState>(&payload) else {
+        let Ok(state) = crate::types::decode_json_lenient::<TimelineState>(&payload) else {
             continue;
         };
         if state.memory.directives.is_empty() {
@@ -1827,7 +1804,7 @@ impl Overlay {
         let Some((raw, token)) = self.timelines_payload(scope.clone())? else {
             return Ok((empty_timeline_state(), String::new()));
         };
-        let mut state: TimelineState = serde_json::from_str(&raw)?;
+        let mut state: TimelineState = crate::types::decode_json_lenient(&raw)?;
         self.adopt_projection_ids(&scope, &token, &mut state.memory)?;
         state.normalize()?;
         Ok((state, token))
@@ -1856,20 +1833,25 @@ impl Overlay {
         let Some((raw, _)) = self.timelines_payload(scope)? else {
             return Ok((0, 0));
         };
-        let val: JsonValue = serde_json::from_str(&raw)?;
-        let fmt = val.get("format").and_then(|v| v.as_str()).unwrap_or("");
-        if fmt != TIMELINE_FORMAT {
+        #[derive(serde::Deserialize)]
+        struct EmptyPendingObj {}
+        #[derive(serde::Deserialize)]
+        struct TimelineProgressHead {
+            #[serde(default)]
+            format: String,
+            #[serde(default)]
+            watermark: i64,
+            #[serde(default, deserialize_with = "crate::types::null_as_default")]
+            pending: Vec<EmptyPendingObj>,
+        }
+        let head: TimelineProgressHead = crate::types::decode_json_lenient(&raw)?;
+        if head.format != TIMELINE_FORMAT {
             return Err(StoreError::other(format!(
-                "unsupported timelines format {fmt:?}"
+                "unsupported timelines format {:?}",
+                head.format
             )));
         }
-        let wm = val.get("watermark").and_then(|v| v.as_i64()).unwrap_or(0);
-        let held = val
-            .get("pending")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        Ok((wm, held))
+        Ok((head.watermark, head.pending.len()))
     }
 
     pub fn save_timelines(
@@ -1878,11 +1860,14 @@ impl Overlay {
         previous: &str,
         mut state: TimelineState,
     ) -> StoreResult<String> {
+        if self.readonly {
+            return Err(StoreError::ReadOnly("overlay is readonly".to_string()));
+        }
         scope.source_ids.clear();
         let raw = marshal_timeline(scope.clone(), previous, &mut state)?;
         let token = make_reference("timelines", &raw).hash;
         let sk = scope_key(scope.clone());
-        let mut conn = self.db.lock();
+        let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = if previous.is_empty() {
             tx.execute(
@@ -1914,6 +1899,9 @@ impl Overlay {
         mut state: TimelineState,
         backfills: &[LinkBackfillRecord],
     ) -> StoreResult<String> {
+        if self.readonly {
+            return Err(StoreError::ReadOnly("overlay is readonly".to_string()));
+        }
         let Some(st) = store else {
             return self.save_timelines(scope, previous, state);
         };
@@ -1927,7 +1915,7 @@ impl Overlay {
         if let Some((wdb, _)) = st.aux_db(true)? {
             if Arc::ptr_eq(&wdb, &self.db) {
                 st.ensure_extractions_ready_conn(&wdb)?;
-                let mut conn = self.db.lock();
+                let mut conn = self.db.lock_conn()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let sk = scope_key(scope.clone());
                 let n = if previous.is_empty() {
@@ -1969,10 +1957,13 @@ impl Overlay {
         save_timeline: bool,
         verified_keys: &[String],
     ) -> StoreResult<String> {
+        if self.readonly && save_timeline {
+            return Err(StoreError::ReadOnly("overlay is readonly".to_string()));
+        }
         scope.source_ids.clear();
 
         if let Some(st) = store {
-            if !st.read_only() && !verified_keys.is_empty() {
+            if !self.readonly && !st.read_only() && !verified_keys.is_empty() {
                 if let Some((wdb, _)) = st.aux_db(true)? {
                     if Arc::ptr_eq(&wdb, &self.db) {
                         let (raw, token) = if save_timeline {
@@ -1983,7 +1974,7 @@ impl Overlay {
                             (String::new(), previous.to_string())
                         };
                         st.ensure_extractions_ready_conn(&wdb)?;
-                        let mut conn = self.db.lock();
+                        let mut conn = self.db.lock_conn()?;
                         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                         let sk = scope_key(scope.clone());
                         if save_timeline {
@@ -2110,7 +2101,7 @@ fn enqueue_link_backfill_conn(
     }
     scope.source_ids.clear();
     let s_key = scope_key(scope.clone());
-    let scope_raw = serde_json::to_string(&scope).unwrap_or_else(|_| "{}".to_string());
+    let scope_raw = crate::types::go_json_marshal(&scope).unwrap_or_else(|_| "{}".to_string());
     let mut bf_id = rec.backfill_id.trim().to_string();
     if bf_id.is_empty() || bf_id == ext_key {
         let prefix_len = 16usize.min(s_key.len());
@@ -2509,12 +2500,12 @@ impl Store {
             let conn = pool.acquire()?;
             Ok(Some(f(&conn)?))
         } else {
-            let conn = wdb.lock();
+            let conn = wdb.lock_conn()?;
             Ok(Some(f(&conn)?))
         }
     }
 
-    fn require_aux_write(&self, create: bool) -> StoreResult<Arc<parking_lot::Mutex<Connection>>> {
+    fn require_aux_write(&self, create: bool) -> StoreResult<Arc<crate::schema::DbSlot>> {
         if self.readonly {
             return Err(StoreError::ReadOnly("store is readonly".to_string()));
         }
@@ -2526,7 +2517,7 @@ impl Store {
 
     pub(crate) fn ensure_extractions_ready_conn(
         &self,
-        wdb: &Arc<parking_lot::Mutex<Connection>>,
+        wdb: &Arc<crate::schema::DbSlot>,
     ) -> StoreResult<()> {
         if self.extractions_ready.load(AtomicOrdering::Acquire) {
             return Ok(());
@@ -2536,7 +2527,7 @@ impl Store {
             return Ok(());
         }
         {
-            let mut conn = wdb.lock();
+            let mut conn = wdb.lock_conn()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             crate::schema::migrate_link_backfills_schema_tx(&tx)?;
             tx.commit()?;
@@ -2611,7 +2602,7 @@ impl Store {
         } else {
             rec.created_at
         };
-        let mut conn = wdb.lock();
+        let mut conn = wdb.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO horizon_extractions(cache_key, source_id, model_sig, records_json, payload_json, created_at)
@@ -2772,7 +2763,7 @@ impl Store {
             return Ok(());
         };
         self.ensure_extractions_ready_conn(&wdb)?;
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         enqueue_link_backfill_conn(&conn, scope, &rec)
     }
 
@@ -2829,7 +2820,7 @@ impl Store {
         };
         self.ensure_extractions_ready_conn(&wdb)?;
         let now = now_rfc3339_nano();
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         conn.execute(
             "UPDATE horizon_link_backfills SET status = 'verified', verified_at = ?1 WHERE (backfill_id = ?2 OR extraction_key = ?2) AND status = 'pending'",
             params![now, bf_id],
@@ -2849,7 +2840,7 @@ impl Store {
             return Ok(0);
         };
         self.ensure_extractions_ready_conn(&wdb)?;
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         mark_link_backfills_verified_for_scope_conn(&conn, scope, extraction_keys)
     }
 
@@ -2876,7 +2867,7 @@ impl Store {
         self.ensure_extractions_ready_conn(&wdb)?;
         scope.source_ids.clear();
         let s_key = scope_key(scope);
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         conn.execute(
             "UPDATE horizon_link_backfills
              SET status = 'corrupt', reason = ?1
@@ -3049,7 +3040,7 @@ impl Store {
     ) -> StoreResult<()> {
         let wdb = self.require_aux_write(true)?;
         let ret: i32 = if retained { 1 } else { 0 };
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         let n = conn.execute(
             "UPDATE view_versions SET retained = ?1 WHERE view_id = ?2 AND (?3 = '' OR scope = ?3) AND generation = ?4",
             params![ret, view_id, scope_key_str, generation],
@@ -3200,7 +3191,7 @@ impl Store {
     ) -> StoreResult<()> {
         let wdb = self.require_aux_write(true)?;
         let ret: i32 = if retained { 1 } else { 0 };
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         let n = conn.execute(
             "UPDATE view_versions SET retained = ?1 WHERE view_id = ?2 AND (?3 = '' OR scope = ?3) AND result_version = ?4",
             params![ret, view_id, scope_key_str, result_version],
@@ -3228,7 +3219,7 @@ impl Store {
             .map(|s| s.as_str())
             .filter(|s| !s.is_empty())
             .collect();
-        let mut conn = wdb.lock();
+        let mut conn = wdb.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_rfc3339_nano();
 
@@ -3329,7 +3320,7 @@ impl Store {
         let Some((wdb, _)) = self.aux_db(false)? else {
             return Ok(());
         };
-        let mut conn = wdb.lock();
+        let mut conn = wdb.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let table_exists: i64 = tx.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='operations'",
@@ -3379,7 +3370,7 @@ impl Store {
         let Some((wdb, _)) = self.aux_db(false)? else {
             return Ok(());
         };
-        let mut conn = wdb.lock();
+        let mut conn = wdb.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let table_exists: i64 = tx.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='operations'",
@@ -3400,6 +3391,25 @@ impl Store {
         mut op: OperationStatus,
         enforce_target_lock: bool,
     ) -> StoreResult<(OperationStatus, bool)> {
+        if self.readonly {
+            if let Some(res) = self.with_aux_read(|conn| match load_operation_conn(conn, &op.op_id)
+            {
+                Ok(existing) => Ok(Some(existing)),
+                Err(StoreError::OpNotFound) => Ok(None),
+                Err(e) => Err(e),
+            })? {
+                if let Some(existing) = res {
+                    let raw_existing = existing.raw_request_digest();
+                    if existing.target_kind != op.target_kind
+                        || !match_request_digest(raw_existing, &op.request_digest)
+                    {
+                        return Err(StoreError::OpDigestMismatch);
+                    }
+                    return Ok((existing, false));
+                }
+            }
+            return Err(StoreError::ReadOnly("store is readonly".to_string()));
+        }
         let wdb = self.require_aux_write(true)?;
         // In split layout, check write_receipts on records.db before locking aux_db if needed.
         let split_receipt = if !self.unified {
@@ -3408,7 +3418,7 @@ impl Store {
             None
         };
 
-        let mut conn = wdb.lock();
+        let mut conn = wdb.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         match load_operation_conn(&tx, &op.op_id) {
@@ -3523,7 +3533,7 @@ impl Store {
     pub fn prepare_operation_step(&self, op_id: &str, step: OperationStep) -> StoreResult<()> {
         let wdb = self.require_aux_write(true)?;
         let now = now_rfc3339_nano();
-        let mut conn = wdb.lock();
+        let mut conn = wdb.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO ops_steps(op_id, step_index, step_kind, provider_kind, call_type, state, reserved_cost, settled_cost, currency, budget_hold_id, watermark, updated_at)
@@ -3596,7 +3606,7 @@ impl Store {
     ) -> StoreResult<()> {
         let wdb = self.require_aux_write(true)?;
         let now = now_rfc3339_nano();
-        let mut conn = wdb.lock();
+        let mut conn = wdb.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE ops_steps
@@ -3671,7 +3681,7 @@ impl Store {
             STEP_STATE_FAILED
         };
         let now = now_rfc3339_nano();
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         conn.execute(
             "UPDATE ops_steps
              SET state = ?1,
@@ -3701,7 +3711,7 @@ impl Store {
         let wdb = self.require_aux_write(true)?;
         let raw = serde_json::to_string(settled_watermarks)?;
         let now = now_rfc3339_nano();
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         conn.execute(
             "UPDATE operations SET settled_watermarks_json = ?1, updated_at = ?2 WHERE op_id = ?3",
             params![raw, now, op_id],
@@ -3723,7 +3733,7 @@ impl Store {
         }
         let wdb = self.require_aux_write(true)?;
         let now = now_rfc3339_nano();
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         if let Some(wm) = settled_watermarks {
             let wm_json = serde_json::to_string(wm)?;
             conn.execute(
@@ -3779,7 +3789,7 @@ impl Store {
         B: FnOnce(&OperationStatus) -> StoreResult<String>,
     {
         let wdb = self.require_aux_write(true)?;
-        let mut conn = wdb.lock();
+        let mut conn = wdb.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if let Some(hook) = before_commit {
@@ -3855,7 +3865,7 @@ impl Store {
             OP_STATE_FAILED
         };
         let now = now_rfc3339_nano();
-        let conn = wdb.lock();
+        let conn = wdb.lock_conn()?;
         conn.execute(
             "UPDATE operations SET state = ?1, error = ?2, updated_at = ?3 WHERE op_id = ?4",
             params![state, err_msg, now, op_id],
@@ -3970,7 +3980,20 @@ impl Store {
     }
 
     pub fn dispatch(&self, raw: &[u8]) -> StoreResult<JsonValue> {
-        let req_val: JsonValue = serde_json::from_slice(raw)
+        self.dispatch_with_cancel(None, raw)
+    }
+
+    pub fn dispatch_with_cancel(
+        &self,
+        cancel: Option<&localrpc::CancelToken>,
+        raw: &[u8],
+    ) -> StoreResult<JsonValue> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(StoreError::other("context canceled"));
+        }
+        let req_str = std::str::from_utf8(raw)
+            .map_err(|_| StoreError::other("Invalid records request JSON"))?;
+        let req_val: JsonValue = crate::types::decode_json_lenient(req_str)
             .map_err(|_| StoreError::other("Invalid records request JSON"))?;
         let op = req_val
             .get("operation")
@@ -3978,25 +4001,37 @@ impl Store {
             .unwrap_or("");
         match op {
             "get" => {
-                let req: GetRequest = serde_json::from_slice(raw)?;
-                Ok(serde_json::to_value(self.get(req)?)?)
+                let req: GetRequest = crate::types::decode_json_lenient(req_str)?;
+                let res = self.get(req)?;
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    return Err(StoreError::other("context canceled"));
+                }
+                Ok(serde_json::to_value(res)?)
             }
             "put" => {
-                let req: PutRequest<'_> = serde_json::from_slice(raw)?;
+                let req: PutRequest<'_> = crate::types::decode_json_lenient(req_str)?;
                 let rev = self.put(req)?;
                 Ok(serde_json::json!({ "revision": rev }))
             }
             "query" => {
-                let req: QueryRequest = serde_json::from_slice(raw)?;
-                Ok(serde_json::to_value(self.query(req)?)?)
+                let req: QueryRequest = crate::types::decode_json_lenient(req_str)?;
+                let res = self.query(req)?;
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    return Err(StoreError::other("context canceled"));
+                }
+                Ok(serde_json::to_value(res)?)
             }
             "embed" => {
                 let status_only = req_val
                     .get("status")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let req: EmbedRequest = serde_json::from_slice(raw)?;
-                Ok(serde_json::to_value(self.embed(req, status_only)?)?)
+                let req: EmbedRequest = crate::types::decode_json_lenient(req_str)?;
+                let res = self.embed(req, status_only)?;
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    return Err(StoreError::other("context canceled"));
+                }
+                Ok(serde_json::to_value(res)?)
             }
             _ => Err(StoreError::other("Unknown records operation")),
         }
@@ -4008,12 +4043,18 @@ impl Store {
         }
         let server =
             localrpc::listen(path.as_ref()).map_err(|e| StoreError::other(e.to_string()))?;
-        let _rt = self.start_runtime()?;
+        let _rt = match self.start_runtime() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = server.close();
+                return Err(e);
+            }
+        };
         let store_clone = self.clone();
         server
-            .serve(cancel, move |_tok, raw| {
+            .serve(cancel, move |tok, raw| {
                 store_clone
-                    .dispatch(raw)
+                    .dispatch_with_cancel(Some(tok), raw)
                     .map_err(|e| anyhow::anyhow!(e.to_string()))
             })
             .map_err(|e| StoreError::other(e.to_string()))
@@ -4033,7 +4074,13 @@ impl Store {
         }
         let server =
             localrpc::listen(path.as_ref()).map_err(|e| StoreError::other(e.to_string()))?;
-        let _rt = self.start_runtime()?;
+        let _rt = match self.start_runtime() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = server.close();
+                return Err(e);
+            }
+        };
         server
             .serve(cancel, handler)
             .map_err(|e| StoreError::other(e.to_string()))

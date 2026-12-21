@@ -27,7 +27,8 @@ pub use schema::{
     open_overlay_for_store, open_reader, open_reader_db, open_reader_overlay,
     open_reader_overlay_for_store, open_tenant, open_unified, overlay_exists, overlay_path,
     retryable, scope_key, sql_placeholders, sqlite_uri, sqlite_uri_for_host, tenant_exists,
-    views_exist, ConnPool, Overlay, PooledConn, RuntimeHandle, Store, UnchangedCheckFn,
+    views_exist, ConnPool, DbGuard, DbSlot, Overlay, PooledConn, RuntimeHandle, Store,
+    UnchangedCheckFn,
 };
 pub use sources_records::{
     chunk_line_owners, conversation_archive, decode_conversation_archive, dialogue_lines,
@@ -46,3 +47,6 @@ pub use timelines_ops::{
 };
 pub use types::*;
 pub use vectors::vector_dot;
+
+#[cfg(test)]
+mod parity_index_tests;

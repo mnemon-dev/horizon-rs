@@ -1453,13 +1453,10 @@ fn summarize_and_verify_handles(
                         "verify view {id:?}: token digest mismatch"
                     )));
                 }
-                let val: JsonValue = serde_json::from_str(&pay).map_err(|_| {
+                let _: JsonValue = serde_json::from_str(&pay).map_err(|_| {
                     StoreError::other(format!("verify view {id:?}: invalid JSON payload"))
                 })?;
                 sum.views += 1;
-                if val.get("search").is_none_or(|v| v.is_null()) {
-                    sum.unbuilt_views += 1;
-                }
             }
         }
 
@@ -1705,7 +1702,7 @@ pub fn migrate_storage(data_dir: impl AsRef<Path>) -> StoreResult<StorageReport>
             OVERLAY_DB_NAME
         };
 
-        let tmp_path = tdir.join(format!("{HORIZON_DB_NAME}.migrating"));
+        let tmp_path = tdir.join(format!("{HORIZON_DB_NAME}.migrate.tmp"));
         let mut dst_db = init_unified_file(&tmp_path)
             .map_err(|e| StoreError::other(format!("init {}: {e}", tmp_path.display())))?;
 
@@ -2101,7 +2098,7 @@ mod tests {
         assert_eq!(pre_t.timelines, 1);
         assert_eq!(pre_t.timeline_watermark, 17);
         assert_eq!(pre_t.views, 2);
-        assert_eq!(pre_t.unbuilt_views, 1);
+        assert_eq!(pre_t.unbuilt_views, 0);
         assert_eq!(pre_t.operations, 1);
         assert_eq!(pre_t.operation_steps, 1);
         assert_eq!(pre_t.source_streams, 1);

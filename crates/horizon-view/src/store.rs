@@ -5,11 +5,11 @@ use crate::types::{
     ViewPosition, ViewSearchSnapshot, ViewSpec, ViewVersionsResponse, PRESET_HORIZON_V1,
 };
 use horizon_store::{
-    insert_write_receipt_tx, make_reference, open_reader_db, scope_key, ConnPool, GetRequest,
+    decode_json_lenient, go_json_marshal, insert_write_receipt_tx, make_reference,
+    null_as_default, open_reader_db, scope_key, ConnPool, DbGuard, DbSlot, GetRequest,
     OperationSummary, PooledConn, Scope, Store, ViewVersionRecord, WriteReceiptSpec,
     TARGET_VIEW_BUILD, VIEWS_DB_NAME,
 };
-use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -34,7 +34,7 @@ pub(crate) struct ViewState {
     pub serial: i64,
     #[serde(rename = "seen", default, skip_serializing_if = "String::is_empty")]
     pub seen: String,
-    #[serde(rename = "expanded", default)]
+    #[serde(rename = "expanded", default, deserialize_with = "null_as_default")]
     pub expanded: Vec<String>,
     #[serde(rename = "resume", default)]
     pub resume: ViewPosition,
@@ -76,7 +76,7 @@ pub(crate) fn view_state_limit(s: &ViewState) -> usize {
 
 pub(crate) enum ViewReadConn<'a> {
     Pooled(PooledConn),
-    Locked(MutexGuard<'a, Connection>),
+    Locked(DbGuard<'a>),
 }
 
 impl std::ops::Deref for ViewReadConn<'_> {
@@ -91,7 +91,7 @@ impl std::ops::Deref for ViewReadConn<'_> {
 
 #[derive(Clone)]
 pub struct ViewStore {
-    pub(crate) db: Arc<Mutex<Connection>>,
+    pub(crate) db: Arc<DbSlot>,
     pub(crate) readers: Option<Arc<ConnPool>>,
     pub(crate) raw: Store,
     pub(crate) directory: PathBuf,
@@ -173,7 +173,7 @@ pub(crate) fn decode_stored_view(id: &str, token: &str, payload: &str) -> ViewRe
             "View state digest or size is invalid".to_string(),
         ));
     }
-    let mut s: ViewState = serde_json::from_str(payload)?;
+    let mut s: ViewState = decode_json_lenient(payload)?;
     if s.serial < 0
         || s.expanded.len() > 1024
         || s.spec.id != id
@@ -264,7 +264,8 @@ pub fn open_views(
         });
     }
     let path = dir.join(VIEWS_DB_NAME);
-    let conn = if let Ok((c, _)) = open_reader_db(&path) {
+    let conn = if raw.is_quiescent_reader() {
+        let (c, _) = open_reader_db(&path)?;
         c
     } else {
         let c = Connection::open_with_flags(
@@ -276,7 +277,7 @@ pub fn open_views(
         c
     };
     Ok(ViewStore {
-        db: Arc::new(Mutex::new(conn)),
+        db: Arc::new(DbSlot::new(conn)),
         readers: None,
         raw: raw.clone(),
         directory: dir.to_path_buf(),
@@ -318,6 +319,7 @@ impl ViewStore {
         if let Some(r) = &self.readers {
             r.close();
         }
+        self.db.close();
         Ok(())
     }
 
@@ -325,7 +327,7 @@ impl ViewStore {
         if let Some(pool) = &self.readers {
             return Ok(ViewReadConn::Pooled(pool.acquire()?));
         }
-        Ok(ViewReadConn::Locked(self.db.lock()))
+        Ok(ViewReadConn::Locked(self.db.lock_conn()?))
     }
 
     pub(crate) fn load_raw(&self, id: &str) -> ViewResult<(ViewState, String)> {
@@ -366,13 +368,13 @@ impl ViewStore {
         if self.readonly {
             return Err(ViewError::ReadOnly);
         }
-        let payload = serde_json::to_string(s)?;
+        let payload = go_json_marshal(s)?;
         if payload.len() > view_state_limit(s) {
             return Err(ViewError::Invalid);
         }
         let token = make_reference("view", &payload).hash;
         let sk = scope_key(s.spec.scope.clone());
-        let conn = self.db.lock();
+        let conn = self.db.lock_conn()?;
         let n = if previous.is_empty() {
             conn.execute(
                 "INSERT OR IGNORE INTO views(id,scope,token,payload) VALUES(?1,?2,?3,?4)",
@@ -408,7 +410,7 @@ impl ViewStore {
         if self.readonly {
             return Err(ViewError::ReadOnly);
         }
-        let payload = serde_json::to_string(s)?;
+        let payload = go_json_marshal(s)?;
         if payload.len() > view_state_limit(s) {
             return Err(ViewError::Invalid);
         }
@@ -418,7 +420,7 @@ impl ViewStore {
         let sk = scope_key(s.spec.scope.clone());
 
         if self.raw.is_unified() {
-            let mut conn = self.db.lock();
+            let mut conn = self.db.lock_conn()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let n = if previous.is_empty() {
                 tx.execute(
@@ -438,14 +440,14 @@ impl ViewStore {
             let mut spec = receipt.clone();
             spec.source_id = s.spec.id.clone();
             spec.build_response = Some(Arc::new(move |_, _| {
-                serde_json::to_string(&rv_json_copy).unwrap_or_default()
+                go_json_marshal(&rv_json_copy).unwrap_or_default()
             }));
             let (rec, replayed) = insert_write_receipt_tx(&tx, &spec, &token)?;
             if replayed {
                 drop(tx);
                 receipt.committed = rec.clone();
                 receipt.replayed = true;
-                if let Ok(prev_rv) = serde_json::from_str::<RegisteredView>(&rec.response_json) {
+                if let Ok(prev_rv) = decode_json_lenient::<RegisteredView>(&rec.response_json) {
                     if !prev_rv.spec.id.is_empty() {
                         return Ok(prev_rv);
                     }
@@ -464,13 +466,13 @@ impl ViewStore {
         let mut spec = receipt.clone();
         spec.source_id = s.spec.id.clone();
         spec.build_response = Some(Arc::new(move |_, _| {
-            serde_json::to_string(&rv_json_copy).unwrap_or_default()
+            go_json_marshal(&rv_json_copy).unwrap_or_default()
         }));
         let (rec, replayed) = self.raw.commit_unchanged_write_receipt(&spec, &new_token)?;
         receipt.committed = rec.clone();
         receipt.replayed = replayed;
         if replayed {
-            if let Ok(prev_rv) = serde_json::from_str::<RegisteredView>(&rec.response_json) {
+            if let Ok(prev_rv) = decode_json_lenient::<RegisteredView>(&rec.response_json) {
                 if !prev_rv.spec.id.is_empty() {
                     return Ok(prev_rv);
                 }
@@ -624,7 +626,7 @@ impl ViewStore {
                 return Err(ViewError::Conflict);
             }
             let n = {
-                let conn = self.db.lock();
+                let conn = self.db.lock_conn()?;
                 conn.execute(
                     "DELETE FROM views WHERE id=?1 AND token=?2",
                     params![req.id, token],
@@ -704,7 +706,7 @@ impl ViewStore {
                                 let mut spec = receipt.clone();
                                 spec.source_id = s.spec.id.clone();
                                 spec.build_response = Some(Arc::new(move |_, _| {
-                                    serde_json::to_string(&rv_json_copy).unwrap_or_default()
+                                    go_json_marshal(&rv_json_copy).unwrap_or_default()
                                 }));
                                 let (rec, replayed) =
                                     self.raw.commit_unchanged_write_receipt(&spec, &token)?;

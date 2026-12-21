@@ -95,6 +95,10 @@ impl GoSha256 {
         hex::encode(self.finalize())
     }
 
+    pub fn byte_len(&self) -> u64 {
+        self.len
+    }
+
     pub fn marshal_binary(&self) -> [u8; GO_SHA256_MARSHALED_SIZE] {
         let mut b = [0u8; GO_SHA256_MARSHALED_SIZE];
         b[0..4].copy_from_slice(GO_SHA256_MAGIC);
@@ -243,6 +247,11 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub fn resume_digest(state: &[u8]) -> StoreResult<GoSha256> {
+    GoSha256::unmarshal_binary(state)
+        .ok_or_else(|| StoreError::other("digest state: invalid sha256 state"))
+}
+
 pub fn finish_digest(h: &GoSha256) -> String {
     let mut closed = h.clone();
     closed.update(b"]");
@@ -299,7 +308,19 @@ fn write_digest_state(tx: &Transaction<'_>, h: &GoSha256, rev: i64) -> StoreResu
     Ok(())
 }
 
+use std::cell::Cell;
+
+thread_local! {
+    static THREAD_RECOMPUTE_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns the number of full `recompute_digest` scans executed on the calling thread.
+pub fn recompute_digest_count() -> u64 {
+    THREAD_RECOMPUTE_COUNT.with(|c| c.get())
+}
+
 pub fn recompute_digest(tx: &Transaction<'_>, rev: i64) -> StoreResult<String> {
+    THREAD_RECOMPUTE_COUNT.with(|c| c.set(c.get() + 1));
     let mut h = GoSha256::new();
     h.update(b"[");
     let mut first = true;
@@ -334,8 +355,16 @@ pub fn next_digest<'a>(
     let Some(mut h) = read_digest_state(tx, rev, digest)? else {
         return recompute_digest(tx, rev + 1);
     };
+    const MAX_SHA256_BYTES_BEFORE_ROLLOVER: u64 = (1u64 << 61) - 1;
+    if h.len >= MAX_SHA256_BYTES_BEFORE_ROLLOVER {
+        return recompute_digest(tx, rev + 1);
+    }
     let mut first = digest == EMPTY_REVISION;
     for raw in appended_raws {
+        let add = (if first { 0 } else { 1 }) + (raw.len() as u64);
+        if h.len.saturating_add(add) >= MAX_SHA256_BYTES_BEFORE_ROLLOVER {
+            return recompute_digest(tx, rev + 1);
+        }
         if !first {
             h.update(b",");
         }

@@ -122,12 +122,12 @@ impl QueryDoc {
 }
 
 #[derive(Default)]
-struct SelectionInner {
-    df: Option<Arc<HashMap<String, usize>>>,
-    df_loading: bool,
-    vectors: HashMap<String, Arc<Vec<Vec<f32>>>>,
-    vector_order: Vec<String>,
-    vector_loading: HashSet<String>,
+pub(crate) struct SelectionInner {
+    pub(crate) df: Option<Arc<HashMap<String, usize>>>,
+    pub(crate) df_loading: bool,
+    pub(crate) vectors: HashMap<String, Arc<Vec<Vec<f32>>>>,
+    pub(crate) vector_order: Vec<String>,
+    pub(crate) vector_loading: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -137,11 +137,11 @@ pub(crate) struct QuerySelection {
     pub by_id: HashMap<String, usize>,
     pub total: usize,
     pub ready: bool,
-    pub prefix_limit: usize,
+    pub prefix_limit: std::sync::atomic::AtomicUsize,
     pub first: i64,
     pub last: i64,
-    inner: Mutex<SelectionInner>,
-    cv: Condvar,
+    pub(crate) inner: Mutex<SelectionInner>,
+    pub(crate) cv: Condvar,
     recent: OnceLock<Vec<usize>>,
 }
 
@@ -188,13 +188,25 @@ impl QuerySelection {
             by_id,
             total,
             ready,
-            prefix_limit,
+            prefix_limit: std::sync::atomic::AtomicUsize::new(prefix_limit),
             first,
             last,
             inner: Mutex::new(SelectionInner::default()),
             cv: Condvar::new(),
             recent: OnceLock::new(),
         }
+    }
+
+    pub fn prefix_limit(&self) -> usize {
+        self.prefix_limit
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn set_prefix_limit(&self, val: usize) {
+        self.prefix_limit
+            .store(val, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn prepare_recent(&self) -> &[usize] {
@@ -366,14 +378,70 @@ fn parse_string_filter(val: Option<&JsonValue>) -> (bool, bool, &str) {
     }
 }
 
-fn js_string(val: &JsonValue) -> String {
+fn format_go_sprint_f64(f: f64) -> String {
+    if !f.is_finite() {
+        return f.to_string();
+    }
+    let abs = f.abs();
+    if abs == 0.0 || (1e-4..1e6).contains(&abs) {
+        f.to_string()
+    } else {
+        let s = format!("{f:e}");
+        if let Some((mant, exp)) = s.split_once('e') {
+            let (sign, digits) = if let Some(d) = exp.strip_prefix('-') {
+                ('-', d)
+            } else if let Some(d) = exp.strip_prefix('+') {
+                ('+', d)
+            } else {
+                ('+', exp)
+            };
+            if digits.len() == 1 {
+                format!("{mant}e{sign}0{digits}")
+            } else {
+                format!("{mant}e{sign}{digits}")
+            }
+        } else {
+            s
+        }
+    }
+}
+
+fn go_fmt_sprint_val(val: &JsonValue, nested: bool) -> String {
     match val {
-        JsonValue::Null => "null".to_string(),
+        JsonValue::Null => {
+            if nested {
+                "<nil>".to_string()
+            } else {
+                "null".to_string()
+            }
+        }
         JsonValue::String(s) => s.clone(),
         JsonValue::Bool(b) => b.to_string(),
-        JsonValue::Number(n) => n.to_string(),
-        _ => val.to_string(),
+        JsonValue::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                format_go_sprint_f64(f)
+            } else {
+                n.to_string()
+            }
+        }
+        JsonValue::Array(arr) => {
+            let inner: Vec<String> = arr.iter().map(|v| go_fmt_sprint_val(v, true)).collect();
+            format!("[{}]", inner.join(" "))
+        }
+        JsonValue::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{k}:{}", go_fmt_sprint_val(&map[k], true)))
+                .collect();
+            format!("map[{}]", inner.join(" "))
+        }
     }
+}
+
+fn js_string(val: &JsonValue) -> String {
+    go_fmt_sprint_val(val, false)
 }
 
 fn scalar_equal(a: Option<&JsonValue>, b: Option<&JsonValue>) -> bool {
@@ -623,13 +691,47 @@ pub(crate) struct DerivedIndex {
 }
 
 fn parse_time(value: &str) -> Result<DateTime<FixedOffset>, ()> {
+    let utc = FixedOffset::east_opt(0).ok_or(())?;
     if value.len() == 10 {
+        let b = value.as_bytes();
+        if b[4] != b'-'
+            || b[7] != b'-'
+            || !b[0..4].iter().all(|c| c.is_ascii_digit())
+            || !b[5..7].iter().all(|c| c.is_ascii_digit())
+            || !b[8..10].iter().all(|c| c.is_ascii_digit())
+        {
+            return Err(());
+        }
         let d = NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| ())?;
         let dt = d.and_hms_opt(0, 0, 0).ok_or(())?;
-        let utc = FixedOffset::east_opt(0).ok_or(())?;
         Ok(DateTime::from_naive_utc_and_offset(dt, utc))
     } else {
-        DateTime::parse_from_rfc3339(value).map_err(|_| ())
+        let parsed = crate::types::parse_go_rfc3339_nano(value).ok_or(())?;
+        let fo = FixedOffset::east_opt(parsed.offset_secs).unwrap_or(utc);
+        Ok(DateTime::from_naive_utc_and_offset(
+            parsed.utc.naive_utc(),
+            fo,
+        ))
+    }
+}
+
+fn parse_session_day(value: &str) -> Option<String> {
+    if value.len() == 10 {
+        let at = parse_time(value).ok()?;
+        Some(at.format("%Y-%m-%d").to_string())
+    } else {
+        use chrono::Datelike;
+        let parsed = crate::types::parse_go_rfc3339_nano(value)?;
+        let local = parsed
+            .utc
+            .naive_utc()
+            .checked_add_signed(chrono::TimeDelta::seconds(parsed.offset_secs as i64))?;
+        Some(format!(
+            "{:04}-{:02}-{:02}",
+            local.year(),
+            local.month(),
+            local.day()
+        ))
     }
 }
 
@@ -1398,8 +1500,10 @@ impl DerivedIndex {
             }
         }
 
-        let entities_lower: HashSet<String> =
-            q_entities.iter().map(|e| e.to_lowercase()).collect();
+        let entities_lower: HashSet<String> = q_entities
+            .iter()
+            .map(|e| crate::types::go_strings_to_lower(e))
+            .collect();
         let tok_denom = q_tokens.len() as f64;
         let ent_denom = (entities_lower.len().max(1)) as f64;
         let mut seen_entities: HashSet<String> = HashSet::new();
@@ -1421,7 +1525,7 @@ impl DerivedIndex {
                         seen_entities.clear();
                         let mut matched = 0usize;
                         for ent in named_list {
-                            let low = ent.to_lowercase();
+                            let low = crate::types::go_strings_to_lower(ent);
                             if entities_lower.contains(&low) && seen_entities.insert(low) {
                                 matched += 1;
                             }
@@ -1648,11 +1752,11 @@ fn session_of(r: &InternalRecord, session: &str, document: &str, event_at: &str)
         if val.is_empty() {
             continue;
         }
-        if let Ok(at) = parse_time(val) {
+        if let Some(day_str) = parse_session_day(val) {
             let mut b = String::with_capacity(r.scope.len() + 32);
             write_place_key(&mut b, r);
             b.push_str("\x00day\x00");
-            b.push_str(&at.format("%Y-%m-%d").to_string());
+            b.push_str(&day_str);
             return Some(b);
         }
     }
@@ -1664,6 +1768,14 @@ fn session_of(r: &InternalRecord, session: &str, document: &str, event_at: &str)
 impl Store {
     pub(crate) fn cache(&self) -> Option<Arc<QueryCache>> {
         self.index_state.cache.lock().clone()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn enable_fresh_query_cache(&self) -> Arc<QueryCache> {
+        let c = Arc::new(QueryCache::new());
+        *self.index_state.cache.lock() = Some(Arc::clone(&c));
+        c
     }
 
     pub(crate) fn cached_vector(
@@ -2258,7 +2370,7 @@ impl Store {
                 let mut lookups: HashMap<String, SourceLookup> = HashMap::new();
                 for dk in chunks_by_doc.keys() {
                     let lk = lookups.entry(dk.source_id.clone()).or_default();
-                    let lower = dk.doc_id.to_lowercase();
+                    let lower = crate::types::go_strings_to_lower(&dk.doc_id);
                     lk.lower_id.insert(lower.clone(), dk.doc_id.clone());
                     let ext = posix_ext(&lower);
                     let no_ext = lower.strip_suffix(ext).unwrap_or(&lower).to_string();
@@ -2271,7 +2383,7 @@ impl Store {
                         lk.base_target.insert(base_no_ext, dk.doc_id.clone());
                     }
                     if let Some(t) = title_by_doc.get(dk) {
-                        let t_low = t.trim().to_lowercase();
+                        let t_low = crate::types::go_strings_to_lower(t.trim());
                         if !t_low.is_empty() {
                             *lk.title_counts.entry(t_low.clone()).or_insert(0) += 1;
                             lk.title_target.insert(t_low, dk.doc_id.clone());
@@ -2312,7 +2424,7 @@ impl Store {
                             }
                         }
                         if let Some(lk) = lookups.get(src_id) {
-                            let lower = clean.to_lowercase();
+                            let lower = crate::types::go_strings_to_lower(&clean);
                             let ext = posix_ext(&lower);
                             let lower_no_ext = lower.strip_suffix(ext).unwrap_or(&lower);
                             for cand_opt in [
@@ -3925,6 +4037,103 @@ mod tests {
         let _ = std::net::TcpStream::connect(url.trim_start_matches("http://"));
         let _ = join.join();
         let _ = store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_derived_cache_keeps_one_entry_per_generation() {
+        let dir = std::env::temp_dir().join(format!("hz-dcache-{}", uuid::Uuid::new_v4()));
+        let store = open_unified(&dir, false).expect("open");
+        let cache = store.enable_fresh_query_cache();
+
+        store
+            .put(PutRequest {
+                upsert: vec![indexed_record("x", "x notes", JsonValue::Null)],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut m1 = HashMap::new();
+        m1.insert(
+            "x".to_string(),
+            DerivedMetadata {
+                version: 1,
+                entities: vec!["Pallas".to_string()],
+                ..Default::default()
+            },
+        );
+        store.replace_derived_metadata("consolidation", &m1).unwrap();
+        let stale: String = {
+            let conn = store.read_conn().unwrap();
+            conn.query_row("SELECT value FROM meta WHERE key='derived'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+
+        let mut m2 = HashMap::new();
+        m2.insert(
+            "x".to_string(),
+            DerivedMetadata {
+                version: 1,
+                entities: vec!["Hermes".to_string()],
+                ..Default::default()
+            },
+        );
+        store.replace_derived_metadata("consolidation", &m2).unwrap();
+
+        let (rev, hash) = {
+            let conn = store.read_conn().unwrap();
+            resolve_revision(&conn, "").unwrap()
+        };
+        let all = store.load_query_records(rev, &hash).unwrap();
+
+        let mut input = JsonMap::new();
+        input.insert("query".to_string(), json!("x"));
+        input.insert("match".to_string(), json!("words"));
+        let req = QueryRequest {
+            input,
+            index: Some(IndexPolicy {
+                version: 1,
+                entities: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let idx = store
+                .derived_cached(rev, &hash, &all, &req, None, &stale)
+                .unwrap();
+            assert_ne!(idx.generation, stale);
+        }
+        {
+            let st = cache.mu.lock();
+            assert_eq!(st.derived_order.len(), 1);
+            assert_eq!(st.derived.len(), 1);
+            assert_eq!(st.derived_docs, 1);
+        }
+
+        // Eviction past 4 policies keeps max 4 entries and accurate doc count
+        for pol in [
+            IndexPolicy { version: 1, lexical: true, ..Default::default() },
+            IndexPolicy { version: 1, relations: true, ..Default::default() },
+            IndexPolicy { version: 1, temporal: true, ..Default::default() },
+            IndexPolicy { version: 1, supersedes: true, ..Default::default() },
+            IndexPolicy { version: 1, lexical: true, entities: true, ..Default::default() },
+        ] {
+            let mut r2 = req.clone();
+            r2.index = Some(pol);
+            store
+                .derived_cached(rev, &hash, &all, &r2, None, &stale)
+                .unwrap();
+        }
+        {
+            let st = cache.mu.lock();
+            assert_eq!(st.derived_order.len(), 4);
+            assert_eq!(st.derived.len(), 4);
+            assert_eq!(st.derived_docs, 4);
+        }
+
+        store.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

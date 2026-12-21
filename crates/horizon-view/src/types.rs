@@ -1,7 +1,7 @@
 use horizon_safety::Usage;
 use horizon_store::{
-    Evidence, OperationStatus, OperationSummary, Reference, Scope, ViewVersionRecord,
-    WriteReceiptSpec,
+    deserialize_signed_usize_sentinel, null_as_default, serialize_go_f64, Evidence,
+    OperationStatus, OperationSummary, Reference, Scope, ViewVersionRecord, WriteReceiptSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -48,19 +48,34 @@ pub struct ReadStats {
     pub planner_calls: usize,
     #[serde(rename = "decisionCalls", default)]
     pub decision_calls: usize,
-    #[serde(rename = "queryMs", default)]
+    #[serde(rename = "queryMs", default, serialize_with = "serialize_go_f64")]
     pub query_ms: f64,
-    #[serde(rename = "modelMs", default)]
+    #[serde(rename = "modelMs", default, serialize_with = "serialize_go_f64")]
     pub model_ms: f64,
-    #[serde(rename = "lexicalMs", default, skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        rename = "lexicalMs",
+        default,
+        skip_serializing_if = "is_zero_f64",
+        serialize_with = "serialize_go_f64"
+    )]
     pub lexical_ms: f64,
     #[serde(rename = "candidates", default)]
     pub candidates: usize,
     #[serde(rename = "usage", default)]
     pub usage: Usage,
-    #[serde(rename = "degraded", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "degraded",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub degraded: Vec<String>,
-    #[serde(rename = "indexRoutes", default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        rename = "indexRoutes",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub index_routes: BTreeMap<String, usize>,
 }
 
@@ -76,7 +91,12 @@ pub struct ViewEntry {
     pub count: usize,
     #[serde(rename = "date", default, skip_serializing_if = "String::is_empty")]
     pub date: String,
-    #[serde(rename = "sources", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "sources",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub sources: Vec<String>,
     #[serde(rename = "conflict", default, skip_serializing_if = "is_false")]
     pub conflict: bool,
@@ -126,7 +146,12 @@ pub struct ReadViewRequest {
     pub generation: i64,
     #[serde(rename = "cursor", default, skip_serializing_if = "String::is_empty")]
     pub cursor: String,
-    #[serde(rename = "offset", default, skip_serializing_if = "is_zero_usize")]
+    #[serde(
+        rename = "offset",
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_signed_usize_sentinel"
+    )]
     pub offset: usize,
     #[serde(rename = "ifVersion", default, skip_serializing_if = "String::is_empty")]
     pub if_version: String,
@@ -200,19 +225,39 @@ pub struct ViewSpec {
     pub id: String,
     #[serde(rename = "task", default)]
     pub task: String,
-    #[serde(rename = "scope", default, skip_serializing_if = "is_default_scope")]
+    #[serde(rename = "scope", default)]
     pub scope: Scope,
-    #[serde(rename = "maxItems", default, skip_serializing_if = "is_zero_usize")]
+    #[serde(
+        rename = "maxItems",
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_signed_usize_sentinel"
+    )]
     pub max_items: usize,
-    #[serde(rename = "maxCharacters", default, skip_serializing_if = "is_zero_usize")]
+    #[serde(
+        rename = "maxCharacters",
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_signed_usize_sentinel"
+    )]
     pub max_characters: usize,
-    #[serde(rename = "maxCandidates", default, skip_serializing_if = "is_zero_usize")]
+    #[serde(
+        rename = "maxCandidates",
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_signed_usize_sentinel"
+    )]
     pub max_candidates: usize,
     #[serde(rename = "preset", default, skip_serializing_if = "String::is_empty")]
     pub preset: String,
     #[serde(rename = "source", default, skip_serializing_if = "String::is_empty")]
     pub source: String,
-    #[serde(rename = "topK", default, skip_serializing_if = "is_zero_usize")]
+    #[serde(
+        rename = "topK",
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_signed_usize_sentinel"
+    )]
     pub top_k: usize,
 }
 
@@ -239,7 +284,12 @@ impl std::fmt::Debug for RegisterViewRequest {
 pub struct ViewPosition {
     #[serde(rename = "node", default, skip_serializing_if = "String::is_empty")]
     pub node: String,
-    #[serde(rename = "offset", default, skip_serializing_if = "is_zero_usize")]
+    #[serde(
+        rename = "offset",
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_signed_usize_sentinel"
+    )]
     pub offset: usize,
 }
 
@@ -251,7 +301,7 @@ pub struct RegisteredView {
     pub version: String,
     #[serde(rename = "revision", default)]
     pub revision: String,
-    #[serde(rename = "expanded", default)]
+    #[serde(rename = "expanded", default, deserialize_with = "null_as_default")]
     pub expanded: Vec<String>,
     #[serde(rename = "resume", default)]
     pub resume: ViewPosition,
@@ -297,7 +347,12 @@ pub struct ListViewsRequest {
     pub scope: Scope,
     #[serde(rename = "after", default, skip_serializing_if = "String::is_empty")]
     pub after: String,
-    #[serde(rename = "limit", default, skip_serializing_if = "is_zero_usize")]
+    #[serde(
+        rename = "limit",
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_signed_usize_sentinel"
+    )]
     pub limit: usize,
     #[serde(skip)]
     pub enrich_product_metadata: bool,
@@ -323,7 +378,7 @@ impl std::fmt::Debug for ListViewsRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewList {
-    #[serde(rename = "views", default)]
+    #[serde(rename = "views", default, deserialize_with = "null_as_default")]
     pub views: Vec<RegisteredView>,
     #[serde(rename = "next", default, skip_serializing_if = "String::is_empty")]
     pub next: String,
@@ -333,7 +388,7 @@ pub struct ViewList {
 pub struct ViewVersionsResponse {
     #[serde(rename = "viewId", default)]
     pub view_id: String,
-    #[serde(rename = "scope", default, skip_serializing_if = "is_default_scope")]
+    #[serde(rename = "scope", default)]
     pub scope: Scope,
     #[serde(rename = "specVersion", default)]
     pub spec_version: i64,
@@ -343,7 +398,7 @@ pub struct ViewVersionsResponse {
     pub unbuilt: bool,
     #[serde(rename = "revision", default)]
     pub revision: String,
-    #[serde(rename = "versions", default)]
+    #[serde(rename = "versions", default, deserialize_with = "null_as_default")]
     pub versions: Vec<ViewVersionRecord>,
 }
 
@@ -373,7 +428,12 @@ pub struct Composition {
     pub revision: String,
     #[serde(rename = "generation", default, skip_serializing_if = "is_zero_i64")]
     pub generation: i64,
-    #[serde(rename = "evidence", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "evidence",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub evidence: Vec<Witness>,
 }
 
@@ -385,7 +445,12 @@ pub struct ViewSearchItem {
     pub id: String,
     #[serde(rename = "content", default)]
     pub content: String,
-    #[serde(rename = "score", default, skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        rename = "score",
+        default,
+        skip_serializing_if = "is_zero_f64",
+        serialize_with = "serialize_go_f64"
+    )]
     pub score: f64,
     #[serde(rename = "createdAt", default, skip_serializing_if = "String::is_empty")]
     pub created_at: String,
@@ -393,7 +458,12 @@ pub struct ViewSearchItem {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewSearchSnapshot {
-    #[serde(rename = "witnesses", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "witnesses",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub witnesses: Vec<Witness>,
     #[serde(rename = "rawOnly", default, skip_serializing_if = "is_false")]
     pub raw_only: bool,
@@ -409,9 +479,14 @@ pub struct ViewSearchSnapshot {
     pub built_mask: bool,
     #[serde(rename = "buildSignature", default, skip_serializing_if = "String::is_empty")]
     pub build_signature: String,
-    #[serde(rename = "items", default)]
+    #[serde(rename = "items", default, deserialize_with = "null_as_default")]
     pub items: Vec<ViewSearchItem>,
-    #[serde(rename = "sources", default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        rename = "sources",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub sources: BTreeMap<String, Vec<Reference>>,
     #[serde(rename = "rawRevision", default)]
     pub raw_revision: String,
@@ -467,9 +542,14 @@ pub struct ViewPage {
     pub records_limited: bool,
     #[serde(rename = "text", default)]
     pub text: String,
-    #[serde(rename = "items", default)]
+    #[serde(rename = "items", default, deserialize_with = "null_as_default")]
     pub items: Vec<ViewEntry>,
-    #[serde(rename = "evidence", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "evidence",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub evidence: Vec<ViewEvidence>,
     #[serde(rename = "next", default, skip_serializing_if = "Option::is_none")]
     pub next: Option<usize>,
@@ -479,23 +559,34 @@ pub struct ViewPage {
     pub total: usize,
     #[serde(rename = "truncated", default, skip_serializing_if = "is_false")]
     pub truncated: bool,
-    #[serde(rename = "expanded", default)]
+    #[serde(rename = "expanded", default, deserialize_with = "null_as_default")]
     pub expanded: Vec<String>,
     #[serde(rename = "resume", default)]
     pub resume: ViewPosition,
-    #[serde(rename = "invalidated", default)]
+    #[serde(rename = "invalidated", default, deserialize_with = "null_as_default")]
     pub invalidated: Vec<String>,
     #[serde(rename = "stats", default)]
     pub stats: ViewReadStats,
-    #[serde(rename = "searchItems", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "searchItems",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub search_items: Vec<ViewSearchItem>,
     #[serde(
         rename = "citationSummaries",
         default,
-        skip_serializing_if = "HashMap::is_empty"
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "null_as_default"
     )]
     pub citation_summaries: HashMap<String, Vec<CitationSummary>>,
-    #[serde(rename = "sources", default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        rename = "sources",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub sources: BTreeMap<String, Vec<Reference>>,
     #[serde(rename = "generation", default, skip_serializing_if = "is_zero_i64")]
     pub generation: i64,
@@ -511,14 +602,25 @@ pub struct ViewPage {
     pub delivery_id: String,
     #[serde(rename = "payloadDigest", default, skip_serializing_if = "String::is_empty")]
     pub payload_digest: String,
-    #[serde(rename = "mandatoryDeltas", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "mandatoryDeltas",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub mandatory_deltas: Vec<MandatoryDelta>,
-    #[serde(rename = "coveredDeltaIds", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "coveredDeltaIds",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub covered_delta_ids: Vec<String>,
     #[serde(
         rename = "undeliveredDeltaIds",
         default,
-        skip_serializing_if = "Vec::is_empty"
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
     )]
     pub undelivered_delta_ids: Vec<String>,
     #[serde(rename = "versionGap", default, skip_serializing_if = "is_false")]

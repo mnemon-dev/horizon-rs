@@ -623,37 +623,50 @@ pub fn shown_items(
     keep
 }
 
+fn record_lines(content: &str, data: & std::collections::BTreeMap<String, JsonValue>) -> Vec<RecordLine> {
+    let owners = crate::sources_records::chunk_line_owners(data);
+    if owners.is_empty() {
+        return Vec::new();
+    }
+    let Some((_, rest)) = content.split_once('\n') else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = rest.split('\n').collect();
+    if lines.len() != owners.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, &text_raw) in lines.iter().enumerate() {
+        let owner = &owners[i];
+        let mut text = text_raw;
+        if owner.offset() == 0 {
+            let prefix = format!("{}: ", owner.role());
+            text = text.strip_prefix(&prefix).unwrap_or(text);
+        }
+        out.push(RecordLine {
+            role: owner.role().to_string(),
+            continued: owner.offset() > 0,
+            text: text.to_string(),
+        });
+    }
+    out
+}
+
 pub fn decode_record(raw: &str) -> Option<StoredRecord> {
-    let val: JsonValue = serde_json::from_str(raw).ok()?;
-    let obj = val.as_object()?;
-    let content = obj
-        .get("content")
+    let value: crate::types::RecordValue = crate::types::decode_json_lenient(raw).ok()?;
+    let date = crate::sources_records::evidence_date(&value);
+    let session = value
+        .data
+        .get("session")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let mut session = String::new();
-    let mut lines = Vec::new();
-    if let Some(data) = obj.get("data").and_then(|v| v.as_object()) {
-        if let Some(s) = data.get("session").and_then(|v| v.as_str()) {
-            session = s.to_string();
-        }
-        if let Some(arr) = data.get("lines").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(lo) = item.as_object() {
-                    let role = lo
-                        .get("role")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let offset = lo.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    lines.push(RecordLine { role, offset });
-                }
-            }
-        }
-    }
+    let lines = record_lines(&value.content, &value.data);
     Some(StoredRecord {
-        content,
+        id: value.id,
+        date,
         session,
+        text: value.content,
         lines,
     })
 }
@@ -665,8 +678,11 @@ impl Store {
         &self,
         v: &QuerySelection,
         query: &str,
-        limit: usize,
+        mut limit: usize,
     ) -> StoreResult<Option<Vec<String>>> {
+        if limit == crate::types::NEG_USIZE_SENTINEL {
+            limit = 0;
+        }
         if !self.fts || !v.ready {
             self.wake_lexical();
             return Ok(None);
@@ -774,20 +790,27 @@ mod tests {
 
     #[test]
     fn test_decode_record() {
-        let raw = r#"{"id":"r1","content":"hello","data":{"session":"s-1","lines":[{"role":"user","offset":0},{"role":"assistant","offset":12}]}}"#;
+        let raw = r#"{"id":"r1","date":"2026-03-10","content":"Conversation s-1:\nuser: hello world\nassistant: continued reply","data":{"session":"s-1","lines":[{"role":"user","offset":0},{"role":"assistant","offset":12}]}}"#;
         let dec = decode_record(raw).expect("valid record");
-        assert_eq!(dec.content, "hello");
+        assert_eq!(dec.id, "r1");
+        assert_eq!(dec.date, "2026-03-10");
+        assert_eq!(
+            dec.text,
+            "Conversation s-1:\nuser: hello world\nassistant: continued reply"
+        );
         assert_eq!(dec.session, "s-1");
         assert_eq!(
             dec.lines,
             vec![
                 RecordLine {
                     role: "user".to_string(),
-                    offset: 0
+                    continued: false,
+                    text: "hello world".to_string(),
                 },
                 RecordLine {
                     role: "assistant".to_string(),
-                    offset: 12
+                    continued: true,
+                    text: "assistant: continued reply".to_string(),
                 }
             ]
         );

@@ -223,7 +223,7 @@ pub fn scope_key(mut scope: Scope) -> String {
         scope.source_ids.sort();
         scope.source_ids.dedup();
     }
-    let raw = serde_json::to_string(&scope).unwrap_or_else(|_| "{}".to_string());
+    let raw = crate::types::go_json_marshal(&scope).unwrap_or_else(|_| "{}".to_string());
     make_reference("scope", &raw).hash
 }
 
@@ -352,14 +352,65 @@ impl std::ops::DerefMut for PooledConn {
 impl Drop for PooledConn {
     fn drop(&mut self) {
         if let Some(c) = self.conn.take() {
-            let mut st = self.pool.state.lock();
-            if st.closed {
-                st.total = st.total.saturating_sub(1);
-            } else {
-                st.idle.push(c);
-            }
-            self.pool.cond.notify_one();
+            let drop_outside = {
+                let mut st = self.pool.state.lock();
+                if st.closed {
+                    st.total = st.total.saturating_sub(1);
+                    self.pool.cond.notify_one();
+                    Some(c)
+                } else {
+                    st.idle.push(c);
+                    self.pool.cond.notify_one();
+                    None
+                }
+            };
+            drop(drop_outside);
         }
+    }
+}
+
+/// Closable writer SQLite connection slot matching Go's `*sql.DB` `.Close()` lifecycle.
+pub struct DbSlot(Mutex<Option<Connection>>);
+
+pub struct DbGuard<'a>(parking_lot::MutexGuard<'a, Option<Connection>>);
+
+impl std::ops::Deref for DbGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("sql: database is closed")
+    }
+}
+
+impl std::ops::DerefMut for DbGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("sql: database is closed")
+    }
+}
+
+impl DbSlot {
+    pub fn new(conn: Connection) -> Self {
+        Self(Mutex::new(Some(conn)))
+    }
+
+    pub fn lock_conn(&self) -> StoreResult<DbGuard<'_>> {
+        let guard = self.0.lock();
+        if guard.is_none() {
+            return Err(StoreError::other("sql: database is closed"));
+        }
+        Ok(DbGuard(guard))
+    }
+
+    pub fn lock(&self) -> DbGuard<'_> {
+        self.lock_conn().expect("sql: database is closed")
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.0.lock().is_none()
+    }
+
+    pub fn close(&self) {
+        let conn = self.0.lock().take();
+        drop(conn);
     }
 }
 
@@ -398,14 +449,14 @@ impl ConnPool {
         loop {
             let should_open = {
                 let mut st = self.state.lock();
+                if st.closed {
+                    return Err(StoreError::other("sql: database is closed"));
+                }
                 if let Some(conn) = st.idle.pop() {
                     return Ok(PooledConn {
                         pool: Arc::clone(self),
                         conn: Some(conn),
                     });
-                }
-                if st.closed {
-                    return Err(StoreError::other("sqlite reader pool is closed"));
                 }
                 if st.total < self.max_conns {
                     st.total += 1;
@@ -434,19 +485,26 @@ impl ConnPool {
         }
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
     pub fn close(&self) {
-        let mut st = self.state.lock();
-        st.closed = true;
-        let dropped = st.idle.len();
-        st.idle.clear();
-        st.total = st.total.saturating_sub(dropped);
-        self.cond.notify_all();
+        let idle = {
+            let mut st = self.state.lock();
+            st.closed = true;
+            let dropped = st.idle.len();
+            st.total = st.total.saturating_sub(dropped);
+            self.cond.notify_all();
+            std::mem::take(&mut st.idle)
+        };
+        drop(idle);
     }
 }
 
 pub(crate) enum ReadHandle<'a> {
     Pooled(PooledConn),
-    Locked(parking_lot::MutexGuard<'a, Connection>),
+    Locked(DbGuard<'a>),
 }
 
 impl std::ops::Deref for ReadHandle<'_> {
@@ -561,25 +619,18 @@ fn try_open_reader_db(path: &Path) -> StoreResult<(Connection, UnchangedCheckFn)
 pub fn retryable(err: &StoreError) -> bool {
     match err {
         StoreError::Changed => true,
-        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi, msg)) => {
-            use rusqlite::ErrorCode;
-            if matches!(
-                ffi.code,
-                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::CannotOpen
-            ) {
-                return true;
-            }
-            if let Some(m) = msg {
-                let low = m.to_ascii_lowercase();
-                if low.contains("busy")
-                    || low.contains("locked")
-                    || low.contains("recovery")
-                    || low.contains("readonly")
-                {
-                    return true;
-                }
-            }
-            false
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi, _)) => {
+            let code = ffi.extended_code;
+            let primary = code & 0xff;
+            primary == rusqlite::ffi::SQLITE_BUSY
+                || primary == rusqlite::ffi::SQLITE_LOCKED
+                || matches!(
+                    code,
+                    rusqlite::ffi::SQLITE_READONLY_RECOVERY
+                        | rusqlite::ffi::SQLITE_READONLY_CANTINIT
+                        | rusqlite::ffi::SQLITE_READONLY_DIRECTORY
+                        | rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                )
         }
         _ => false,
     }
@@ -629,7 +680,7 @@ pub(crate) fn open_records_conn(path: &Path, readonly: bool) -> StoreResult<Conn
 }
 
 pub(crate) struct AuxHandles {
-    pub(crate) db: Arc<Mutex<Connection>>,
+    pub(crate) db: Arc<DbSlot>,
     pub(crate) readers: Option<Arc<ConnPool>>,
 }
 
@@ -672,7 +723,7 @@ impl std::ops::Deref for Store {
 }
 
 pub struct StoreInner {
-    pub(crate) db: Arc<Mutex<Connection>>,
+    pub(crate) db: Arc<DbSlot>,
     pub(crate) runtime_readers: Mutex<Option<Arc<ConnPool>>>,
     pub(crate) unified_readers: Option<Arc<ConnPool>>,
     pub(crate) dir: PathBuf,
@@ -695,7 +746,7 @@ pub struct StoreInner {
 
 #[derive(Clone)]
 pub struct Overlay {
-    pub(crate) db: Arc<Mutex<Connection>>,
+    pub(crate) db: Arc<DbSlot>,
     pub(crate) readers: Option<Arc<ConnPool>>,
     pub(crate) readonly: bool,
     pub(crate) borrowed: bool,
@@ -725,7 +776,7 @@ pub(crate) struct InternalRecord {
 
 impl InternalRecord {
     pub(crate) fn decode_from_raw(raw: &str) -> StoreResult<Self> {
-        let val: JsonValue = serde_json::from_str(raw)?;
+        let val: JsonValue = crate::types::decode_json_lenient(raw)?;
         let Some(obj) = val.as_object() else {
             return Err(StoreError::other("invalid record JSON: expected object"));
         };
@@ -1358,7 +1409,7 @@ pub fn open_unified(directory: impl AsRef<Path>, readonly: bool) -> StoreResult<
     };
     let store = Store {
         inner: Arc::new(StoreInner {
-            db: Arc::new(Mutex::new(conn)),
+            db: Arc::new(DbSlot::new(conn)),
             runtime_readers: Mutex::new(None),
             unified_readers,
             dir: abs_dir,
@@ -1405,7 +1456,7 @@ pub fn open(directory: impl AsRef<Path>, readonly: bool) -> StoreResult<Store> {
     )?;
     let store = Store {
         inner: Arc::new(StoreInner {
-            db: Arc::new(Mutex::new(conn)),
+            db: Arc::new(DbSlot::new(conn)),
             runtime_readers: Mutex::new(None),
             unified_readers: None,
             dir: abs_dir,
@@ -1447,7 +1498,7 @@ pub fn open_reader(directory: impl AsRef<Path>) -> StoreResult<Store> {
     )?;
     let store = Store {
         inner: Arc::new(StoreInner {
-            db: Arc::new(Mutex::new(conn)),
+            db: Arc::new(DbSlot::new(conn)),
             runtime_readers: Mutex::new(None),
             unified_readers: None,
             dir: abs_dir,
@@ -1511,7 +1562,7 @@ pub fn open_overlay(path: impl AsRef<Path>, readonly: bool) -> StoreResult<Overl
         None
     };
     Ok(Overlay {
-        db: Arc::new(Mutex::new(conn)),
+        db: Arc::new(DbSlot::new(conn)),
         readers,
         readonly,
         borrowed: false,
@@ -1524,7 +1575,7 @@ pub fn open_reader_overlay(
     match open_reader_db(path) {
         Ok((conn, check)) => Ok(Some((
             Overlay {
-                db: Arc::new(Mutex::new(conn)),
+                db: Arc::new(DbSlot::new(conn)),
                 readers: None,
                 readonly: true,
                 borrowed: false,
@@ -1582,6 +1633,7 @@ impl Overlay {
         if let Some(r) = &self.readers {
             r.close();
         }
+        self.db.close();
         Ok(())
     }
 
@@ -1589,7 +1641,7 @@ impl Overlay {
         self.readonly
     }
 
-    pub fn writer_db(&self) -> &Arc<Mutex<Connection>> {
+    pub fn writer_db(&self) -> &Arc<DbSlot> {
         &self.db
     }
 
@@ -1597,25 +1649,60 @@ impl Overlay {
         if let Some(pool) = &self.readers {
             return Ok(ReadHandle::Pooled(pool.acquire()?));
         }
-        Ok(ReadHandle::Locked(self.db.lock()))
+        Ok(ReadHandle::Locked(self.db.lock_conn()?))
     }
 }
 
+fn default_some_empty_processed() -> Option<HashMap<String, i64>> {
+    Some(HashMap::new())
+}
+
+fn is_none_or_empty_processed(p: &Option<HashMap<String, i64>>) -> bool {
+    let _ = p;
+    false
+}
+
 #[allow(dead_code)]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct OverlayState {
     #[serde(rename = "revision", default)]
     pub revision: String,
-    #[serde(rename = "processed", default)]
-    pub processed: HashMap<String, i64>,
-    #[serde(rename = "items", default)]
+    #[serde(
+        rename = "processed",
+        default = "default_some_empty_processed",
+        skip_serializing_if = "is_none_or_empty_processed"
+    )]
+    pub processed: Option<HashMap<String, i64>>,
+    #[serde(
+        rename = "items",
+        default,
+        deserialize_with = "crate::types::null_as_default"
+    )]
     pub items: Vec<IndexItem>,
     #[serde(rename = "truncated", default)]
     pub truncated: bool,
-    #[serde(rename = "vectors", default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        rename = "vectors",
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "crate::types::null_as_default"
+    )]
     pub vectors: HashMap<String, Vec<f32>>,
     #[serde(rename = "vectorModel", default, skip_serializing_if = "String::is_empty")]
     pub vector_model: String,
+}
+
+impl Default for OverlayState {
+    fn default() -> Self {
+        Self {
+            revision: String::new(),
+            processed: Some(HashMap::new()),
+            items: Vec::new(),
+            truncated: false,
+            vectors: HashMap::new(),
+            vector_model: String::new(),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1637,8 +1724,15 @@ impl Overlay {
             return Err(StoreError::other("derived index payload digest changed"));
         }
         let state: OverlayState = serde_json::from_str(&raw)?;
-        if state.items.len() > 420 || state.processed.len() > 200_000 {
-            return Err(StoreError::other("derived index exceeds its supported bounds"));
+        let Some(ref proc_map) = state.processed else {
+            return Err(StoreError::other(
+                "derived index exceeds its supported bounds",
+            ));
+        };
+        if state.items.len() > 420 || proc_map.len() > 200_000 {
+            return Err(StoreError::other(
+                "derived index exceeds its supported bounds",
+            ));
         }
         Ok((state, token))
     }
@@ -1649,10 +1743,13 @@ impl Overlay {
         previous: &str,
         state: &OverlayState,
     ) -> StoreResult<()> {
-        let raw = serde_json::to_string(state)?;
+        if self.readonly {
+            return Err(StoreError::ReadOnly("overlay is readonly".to_string()));
+        }
+        let raw = crate::types::go_json_marshal(state)?;
         let token = make_reference("index", &raw).hash;
         let sk = scope_key(scope);
-        let conn = self.db.lock();
+        let conn = self.db.lock_conn()?;
         let n = if previous.is_empty() {
             conn.execute(
                 "INSERT OR IGNORE INTO overlays(scope,token,payload) VALUES(?1,?2,?3)",
@@ -1812,7 +1909,7 @@ pub(crate) fn project_records_to_hz_in_tx(
         }
         let mut content_cow: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(&r.content);
         if !r.has_content && !r.raw.is_empty() {
-            let Ok(fallback) = serde_json::from_str::<RecordValue>(&r.raw) else {
+            let Ok(fallback) = crate::types::decode_json_lenient::<RecordValue>(&r.raw) else {
                 continue;
             };
             content_cow = std::borrow::Cow::Owned(fallback.content);
@@ -1940,11 +2037,15 @@ impl Store {
         self.readonly
     }
 
+    pub fn is_quiescent_reader(&self) -> bool {
+        self.unchanged.is_some()
+    }
+
     pub fn has_any_attachments(&self) -> bool {
         self.has_any_attachments.load(Ordering::Acquire)
     }
 
-    pub fn write_db(&self) -> &Arc<Mutex<Connection>> {
+    pub fn write_db(&self) -> &Arc<DbSlot> {
         &self.db
     }
 
@@ -1968,7 +2069,9 @@ impl Store {
             if let Some(r) = aux.readers {
                 r.close();
             }
+            aux.db.close();
         }
+        self.db.close();
         Ok(())
     }
 
@@ -1983,19 +2086,31 @@ impl Store {
         if let Some(pool) = self.active_reader_pool() {
             return Ok(ReadHandle::Pooled(pool.acquire()?));
         }
-        Ok(ReadHandle::Locked(self.db.lock()))
+        Ok(ReadHandle::Locked(self.db.lock_conn()?))
     }
 
     pub fn aux_db(
         &self,
         create: bool,
-    ) -> StoreResult<Option<(Arc<Mutex<Connection>>, Option<Arc<ConnPool>>)>> {
+    ) -> StoreResult<Option<(Arc<DbSlot>, Option<Arc<ConnPool>>)>> {
+        if self.db.is_closed() {
+            return Err(StoreError::other("sql: database is closed"));
+        }
         if self.unified {
             return Ok(Some((Arc::clone(&self.db), self.active_reader_pool())));
         }
         let mut guard = self.aux.lock();
         if let Some(aux) = guard.as_ref() {
-            return Ok(Some((Arc::clone(&aux.db), aux.readers.as_ref().map(Arc::clone))));
+            if aux.db.is_closed() {
+                return Err(StoreError::other("sql: database is closed"));
+            }
+            return Ok(Some((
+                Arc::clone(&aux.db),
+                aux.readers
+                    .as_ref()
+                    .filter(|p| !p.is_closed())
+                    .map(Arc::clone),
+            )));
         }
         let path = self.dir.join(VIEWS_DB_NAME);
         if !path_exists(&path) {
@@ -2012,7 +2127,7 @@ impl Store {
         }
         if self.readonly && self.unchanged.is_some() {
             let (conn, _) = open_reader_db(&path)?;
-            let db = Arc::new(Mutex::new(conn));
+            let db = Arc::new(DbSlot::new(conn));
             *guard = Some(AuxHandles {
                 db: Arc::clone(&db),
                 readers: None,
@@ -2044,7 +2159,7 @@ PRAGMA cache_size=-1000;
         } else {
             None
         };
-        let db = Arc::new(Mutex::new(conn));
+        let db = Arc::new(DbSlot::new(conn));
         *guard = Some(AuxHandles {
             db: Arc::clone(&db),
             readers: readers.as_ref().map(Arc::clone),
@@ -2148,7 +2263,7 @@ PRAGMA cache_size=-1000;
                 "records put is unavailable with --readonly".to_string(),
             ));
         }
-        let mut conn = self.db.lock();
+        let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let on_commit = req.on_tx_commit.take();
         let hash = self.put_in_tx(&tx, &req)?;
@@ -2383,8 +2498,10 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
     }
 
     pub fn heads(&self, hash: &str, scope: Scope) -> StoreResult<(String, Vec<Head>)> {
-        let conn = self.read_conn()?;
-        let (rev, resolved_hash) = resolve_revision(&conn, hash)?;
+        let (rev, resolved_hash) = {
+            let conn = self.read_conn()?;
+            resolve_revision(&conn, hash)?
+        };
         let resolved = if !scope.source_ids.is_empty()
             && self.has_attachments.load(Ordering::Acquire)
         {
@@ -2395,9 +2512,10 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
                 ..Default::default()
             }
         };
-        let docs = self.query_records_at(&conn, rev)?;
+        let docs = self.load_query_records(rev, &resolved_hash)?;
         let mut heads = Vec::with_capacity(docs.len());
-        for r in &docs {
+        for d in docs.iter() {
+            let r = &d.rec;
             if is_head_record(r, &resolved.scope)
                 && (!resolved.has_restrictions || resolved.allows_internal_record(r))
             {
@@ -2426,17 +2544,12 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
         let mut out = Vec::new();
         loop {
             let mut stmt = conn.prepare(
-                "SELECT seq,rowid,record_json,kind,scope,workspace_id,session_id,state,
-                        CASE WHEN json_type(record_json,'$.data.sourceId')='text' THEN json_extract(record_json,'$.data.sourceId') END
+                "SELECT seq,rowid,record_json,kind,scope,workspace_id,session_id,state
                  FROM record_versions WHERE rev_to IS NULL AND seq>?1 ORDER BY seq LIMIT ?2",
             )?;
             let mut rows = stmt.query(params![after, PAGE_BATCH as i64])?;
             let mut batch = Vec::new();
             while let Some(row) = rows.next()? {
-                let mut data = JsonMap::new();
-                if let Some(sid) = row.get::<_, Option<String>>(8)? {
-                    data.insert("sourceId".to_string(), JsonValue::String(sid));
-                }
                 let rec = InternalRecord {
                     seq: row.get(0)?,
                     version_id: row.get(1)?,
@@ -2446,7 +2559,7 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
                     workspace_id: row.get(5)?,
                     session_id: row.get(6)?,
                     state: row.get(7)?,
-                    data,
+                    data: JsonMap::new(),
                     ..Default::default()
                 };
                 batch.push(rec);
@@ -2476,15 +2589,10 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
         let conn = self.read_conn()?;
         let row = conn
             .query_row(
-                "SELECT seq,rowid,record_json,kind,scope,workspace_id,session_id,state,
-                        CASE WHEN json_type(record_json,'$.data.sourceId')='text' THEN json_extract(record_json,'$.data.sourceId') END
+                "SELECT seq,rowid,record_json,kind,scope,workspace_id,session_id,state
                  FROM record_versions WHERE id=?1 AND rev_to IS NULL",
                 params![id],
                 |r| {
-                    let mut data = JsonMap::new();
-                    if let Some(sid) = r.get::<_, Option<String>>(8)? {
-                        data.insert("sourceId".to_string(), JsonValue::String(sid));
-                    }
                     Ok(InternalRecord {
                         id: id.to_string(),
                         seq: r.get(0)?,
@@ -2495,7 +2603,7 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
                         workspace_id: r.get(5)?,
                         session_id: r.get(6)?,
                         state: r.get(7)?,
-                        data,
+                        data: JsonMap::new(),
                         ..Default::default()
                     })
                 },
@@ -2522,18 +2630,13 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
     ) -> StoreResult<(usize, Vec<String>)> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id,kind,scope,workspace_id,session_id,state,
-                    CASE WHEN json_type(record_json,'$.data.sourceId')='text' THEN json_extract(record_json,'$.data.sourceId') END
+            "SELECT id,kind,scope,workspace_id,session_id,state
              FROM record_versions WHERE rev_to IS NULL AND rowid>?1 ORDER BY rowid",
         )?;
         let mut rows = stmt.query(params![version])?;
         let mut count = 0usize;
         let mut ids = Vec::new();
         while let Some(row) = rows.next()? {
-            let mut data = JsonMap::new();
-            if let Some(sid) = row.get::<_, Option<String>>(6)? {
-                data.insert("sourceId".to_string(), JsonValue::String(sid));
-            }
             let r = InternalRecord {
                 id: row.get(0)?,
                 kind: row.get(1)?,
@@ -2541,7 +2644,7 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
                 workspace_id: row.get(3)?,
                 session_id: row.get(4)?,
                 state: row.get(5)?,
-                data,
+                data: JsonMap::new(),
                 ..Default::default()
             };
             if !is_head_record(&r, &scope) {
@@ -2558,8 +2661,7 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
     pub fn count(&self, scope: Scope, version: i64) -> StoreResult<(usize, usize)> {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT rowid,kind,scope,workspace_id,session_id,state,
-                    CASE WHEN json_type(record_json,'$.data.sourceId')='text' THEN json_extract(record_json,'$.data.sourceId') END
+            "SELECT rowid,kind,scope,workspace_id,session_id,state
              FROM record_versions WHERE rev_to IS NULL",
         )?;
         let mut rows = stmt.query([])?;
@@ -2567,17 +2669,13 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
         let mut after = 0usize;
         while let Some(row) = rows.next()? {
             let v: i64 = row.get(0)?;
-            let mut data = JsonMap::new();
-            if let Some(sid) = row.get::<_, Option<String>>(6)? {
-                data.insert("sourceId".to_string(), JsonValue::String(sid));
-            }
             let r = InternalRecord {
                 kind: row.get(1)?,
                 scope: row.get(2)?,
                 workspace_id: row.get(3)?,
                 session_id: row.get(4)?,
                 state: row.get(5)?,
-                data,
+                data: JsonMap::new(),
                 ..Default::default()
             };
             if !is_head_record(&r, &scope) {
@@ -2652,5 +2750,119 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_thread_schema_upgrade_preserves_legacy_rows() {
+        let mut conn = Connection::open_in_memory().expect("open in memory");
+        let tx = conn.transaction().expect("begin tx");
+        tx.execute_batch(
+            "CREATE TABLE hz_threads(thread_id TEXT PRIMARY KEY,workspace_id TEXT,title TEXT,status TEXT,updated_at TEXT);
+             INSERT INTO hz_threads VALUES ('T3','w','old','active','2026');",
+        )
+        .expect("seed legacy hz_threads");
+        for _ in 0..2 {
+            ensure_hz_views_schema_tx(&tx).expect("ensure_hz_views_schema_tx");
+        }
+        let title: String = tx
+            .query_row("SELECT title FROM hz_threads WHERE thread_id='T3'", [], |r| {
+                r.get(0)
+            })
+            .expect("query T3");
+        assert_eq!(title, "old");
+    }
+
+    #[test]
+    fn test_overlay_state_explicit_null_processed_rejected_and_readonly_guarded() {
+        let dir = std::env::temp_dir().join(format!("hz-ov-null-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memory-index.db");
+        let ov = open_overlay(&path, false).unwrap();
+        let sk = scope_key(Scope::default());
+        let bad_payload = r#"{"processed":null}"#;
+        let bad_tok = make_reference("overlay", bad_payload).hash;
+        ov.writer_db()
+            .lock()
+            .execute(
+                "INSERT INTO overlays(scope, token, payload) VALUES (?1, ?2, ?3)",
+                params![sk, bad_tok, bad_payload],
+            )
+            .unwrap();
+        let err = ov.load_overlay_state(Scope::default()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("derived index exceeds its supported bounds"),
+            "got: {err}"
+        );
+
+        // Missing `processed` field defaults to `Some(empty)` and succeeds
+        let ok_payload = r#"{"revision":"abc","items":null}"#;
+        let ok_tok = make_reference("overlay", ok_payload).hash;
+        ov.writer_db()
+            .lock()
+            .execute(
+                "UPDATE overlays SET token=?1, payload=?2 WHERE scope=?3",
+                params![ok_tok, ok_payload, sk],
+            )
+            .unwrap();
+        let (st, tok) = ov.load_overlay_state(Scope::default()).unwrap();
+        assert_eq!(tok, ok_tok);
+        assert!(st.processed.as_ref().unwrap().is_empty());
+        ov.close().unwrap();
+
+        let ro_ov = open_overlay(&path, true).unwrap();
+        assert!(matches!(
+            ro_ov.save_overlay_state(Scope::default(), "tok1", &OverlayState::default()),
+            Err(StoreError::ReadOnly(_))
+        ));
+        ro_ov.close().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_retryable_sqlite_exact_extended_codes() {
+        assert!(retryable(&StoreError::Changed));
+        for code in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_BUSY_SNAPSHOT,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_READONLY_RECOVERY,
+            rusqlite::ffi::SQLITE_READONLY_CANTINIT,
+            rusqlite::ffi::SQLITE_READONLY_DIRECTORY,
+            rusqlite::ffi::SQLITE_READONLY_ROLLBACK,
+        ] {
+            let err = StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ffi::ErrorCode::Unknown,
+                    extended_code: code,
+                },
+                None,
+            ));
+            assert!(retryable(&err), "expected code {code} to be retryable");
+        }
+        // Plain SQLITE_READONLY (8) or SQLITE_READONLY_DBMOVED (1032) must NOT be retryable!
+        for non_retry_code in [
+            rusqlite::ffi::SQLITE_READONLY,
+            rusqlite::ffi::SQLITE_READONLY_DBMOVED,
+            rusqlite::ffi::SQLITE_CORRUPT,
+        ] {
+            let err = StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ffi::ErrorCode::Unknown,
+                    extended_code: non_retry_code,
+                },
+                None,
+            ));
+            assert!(
+                !retryable(&err),
+                "expected code {non_retry_code} NOT to be retryable"
+            );
+        }
+        assert!(!retryable(&StoreError::other("database is locked")));
     }
 }

@@ -47,6 +47,8 @@ pub const TARGET_SOURCE_ATTACH: &str = "source_attach_records";
 pub const TARGET_LITE_ADD: &str = "lite_add";
 pub const TARGET_LITE_SEARCH: &str = "lite_search";
 
+pub const NEG_USIZE_SENTINEL: usize = usize::MAX;
+
 pub(crate) fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -61,6 +63,424 @@ pub(crate) fn is_zero_usize(v: &usize) -> bool {
 }
 pub(crate) fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
+}
+
+pub fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub fn deserialize_signed_usize_sentinel<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SignedUsizeVisitor;
+    impl<'de> serde::de::Visitor<'de> for SignedUsizeVisitor {
+        type Value = usize;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an integer")
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<usize, E> {
+            if v < 0 {
+                Ok(NEG_USIZE_SENTINEL)
+            } else {
+                usize::try_from(v).map_err(|_| E::custom("integer out of range"))
+            }
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<usize, E> {
+            usize::try_from(v).map_err(|_| E::custom("integer out of range"))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<usize, E> {
+            Ok(0)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<usize, E> {
+            Ok(0)
+        }
+    }
+    deserializer.deserialize_any(SignedUsizeVisitor)
+}
+
+pub fn format_go_json_f64(f: f64) -> Result<String, &'static str> {
+    if !f.is_finite() {
+        return Err("json: unsupported value: NaN or Inf");
+    }
+    let abs = f.abs();
+    if abs == 0.0 || (1e-6..1e21).contains(&abs) {
+        Ok(f.to_string())
+    } else {
+        let s = format!("{f:e}");
+        if let Some((mant, exp)) = s.split_once('e') {
+            if exp.starts_with('-') || exp.starts_with('+') {
+                Ok(s)
+            } else {
+                Ok(format!("{mant}e+{exp}"))
+            }
+        } else {
+            Ok(s)
+        }
+    }
+}
+
+pub fn serialize_go_f64<S>(v: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if v.is_finite()
+        && v.fract() == 0.0
+        && !(*v == 0.0 && v.is_sign_negative())
+        && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(v)
+    {
+        serializer.serialize_i64(*v as i64)
+    } else {
+        serializer.serialize_f64(*v)
+    }
+}
+
+/// Serializes `value` matching Go `encoding/json.Marshal`:
+/// - Preserves struct declaration field order
+/// - Formats finite whole-number floats without `.0` and uses Go's `[1e-6, 1e21)` scientific cutoffs
+/// - Escapes `<`, `>`, `&`, `\b` (`\u0008`), `\f` (`\u000c`), U+2028 (`\u2028`), U+2029 (`\u2029`)
+pub fn go_json_marshal<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<String> {
+    let raw = serde_json::to_string(value)?;
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !in_str {
+            let b = bytes[i];
+            if b == b'"' {
+                in_str = true;
+                out.push('"');
+                i += 1;
+            } else if b == b'-' || b.is_ascii_digit() {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let tok = &raw[start..i];
+                if tok.contains(['.', 'e', 'E']) {
+                    let f: f64 = tok.parse().map_err(serde::ser::Error::custom)?;
+                    let formatted = format_go_json_f64(f).map_err(serde::ser::Error::custom)?;
+                    out.push_str(&formatted);
+                } else {
+                    out.push_str(tok);
+                }
+            } else {
+                out.push(b as char);
+                i += 1;
+            }
+        } else {
+            let ch = raw[i..].chars().next().expect("non-empty slice");
+            if ch == '"' {
+                in_str = false;
+                out.push('"');
+                i += 1;
+            } else if ch == '\\' {
+                let esc = bytes[i + 1];
+                if esc == b'u' {
+                    out.push_str(&raw[i..i + 6]);
+                    i += 6;
+                } else {
+                    out.push('\\');
+                    out.push(esc as char);
+                    i += 2;
+                }
+            } else {
+                match ch {
+                    '<' => out.push_str("\\u003c"),
+                    '>' => out.push_str("\\u003e"),
+                    '&' => out.push_str("\\u0026"),
+                    '\u{2028}' => out.push_str("\\u2028"),
+                    '\u{2029}' => out.push_str("\\u2029"),
+                    _ => out.push(ch),
+                }
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Sanitizes unpaired UTF-16 surrogate escapes (`\uD800`..`\uDFFF`) inside JSON string
+/// literals to `\ufffd` so `serde_json` matches Go `encoding/json.Unmarshal` replacement
+/// behavior while leaving valid surrogate pairs and `\\uXXXX` untouched.
+pub fn sanitize_json_lone_surrogates(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw
+        .as_bytes()
+        .windows(2)
+        .any(|w| w == b"\\u" || w == b"\\U")
+    {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_str {
+            if b == b'"' {
+                in_str = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            let esc = bytes[i + 1];
+            if esc == b'u' && i + 6 <= bytes.len() {
+                if let Ok(hex_s) = std::str::from_utf8(&bytes[i + 2..i + 6]) {
+                    if let Ok(code) = u16::from_str_radix(hex_s, 16) {
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            let paired = i + 12 <= bytes.len()
+                                && &bytes[i + 6..i + 8] == b"\\u"
+                                && std::str::from_utf8(&bytes[i + 8..i + 12])
+                                    .ok()
+                                    .and_then(|s| u16::from_str_radix(s, 16).ok())
+                                    .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
+                            if paired {
+                                i += 12;
+                                continue;
+                            }
+                            let buf = out.get_or_insert_with(|| String::with_capacity(raw.len()));
+                            buf.push_str(&raw[copied_until..i]);
+                            buf.push_str("\\ufffd");
+                            i += 6;
+                            copied_until = i;
+                            continue;
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            let buf = out.get_or_insert_with(|| String::with_capacity(raw.len()));
+                            buf.push_str(&raw[copied_until..i]);
+                            buf.push_str("\\ufffd");
+                            i += 6;
+                            copied_until = i;
+                            continue;
+                        }
+                    }
+                }
+                i += 6;
+                continue;
+            }
+            let next_ch = raw[i + 1..].chars().next().expect("checked i+1");
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        let ch = raw[i..].chars().next().expect("checked i");
+        i += ch.len_utf8();
+    }
+    match out {
+        None => std::borrow::Cow::Borrowed(raw),
+        Some(mut buf) => {
+            buf.push_str(&raw[copied_until..]);
+            std::borrow::Cow::Owned(buf)
+        }
+    }
+}
+
+pub fn decode_json_lenient<T: serde::de::DeserializeOwned>(raw: &str) -> serde_json::Result<T> {
+    match serde_json::from_str::<T>(raw) {
+        Ok(v) => Ok(v),
+        Err(err) => match sanitize_json_lone_surrogates(raw) {
+            std::borrow::Cow::Borrowed(_) => Err(err),
+            std::borrow::Cow::Owned(sanitized) => serde_json::from_str::<T>(&sanitized),
+        },
+    }
+}
+
+#[inline]
+pub fn push_go_lower_char(ch: char, out: &mut String) {
+    if ch.is_ascii() {
+        out.push(ch.to_ascii_lowercase());
+    } else if ch == '\u{0130}' {
+        out.push('i');
+    } else {
+        let mut it = ch.to_lowercase();
+        if let Some(first) = it.next() {
+            if it.next().is_none() {
+                out.push(first);
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+}
+
+/// Matches Go's per-rune `strings.ToLower` (`'İ'` U+0130 -> `'i'`, final `'Σ'` -> `'σ'`).
+pub fn go_strings_to_lower(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        push_go_lower_char(ch, &mut out);
+    }
+    out
+}
+
+/// Parsed timestamp matching Go 1.24 `time.Parse(time.RFC3339Nano, s)` (`"2006-01-02T15:04:05.999999999Z07:00"`):
+/// - Strict 4-digit year `0000..=9999`, 2-digit month/day, uppercase `'T'`
+/// - 1-or-2-digit hour (`0..=23`), 2-digit minute (`00..=59`), 2-digit second (`00..=59`)
+/// - Optional `.` or `,` fractional seconds with `>= 1` ASCII digits, truncated (not rounded) after 9 digits
+/// - Strict uppercase `'Z'` or `('+' | '-')` + 2-digit `zh` (`00..=24`) + `':'` + 2-digit `zm` (`00..=99`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoRfc3339Time {
+    pub utc: DateTime<Utc>,
+    pub offset_secs: i32,
+}
+
+impl GoRfc3339Time {
+    pub fn format_rfc3339_nano(&self) -> String {
+        use chrono::{Datelike, Timelike};
+        let local = self
+            .utc
+            .naive_utc()
+            .checked_add_signed(chrono::TimeDelta::seconds(self.offset_secs as i64))
+            .unwrap_or_else(|| self.utc.naive_utc());
+        Self::format_local_parts(
+            local.year(),
+            local.month(),
+            local.day(),
+            local.hour(),
+            local.minute(),
+            local.second(),
+            local.and_utc().timestamp_subsec_nanos(),
+            self.offset_secs,
+        )
+    }
+
+    pub fn format_local_parts(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+        nanos: u32,
+        offset_secs: i32,
+    ) -> String {
+        let y_str = if year < 0 {
+            format!("-{:04}", -(year as i64))
+        } else {
+            format!("{year:04}")
+        };
+        let base = format!("{y_str}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+        let frac_part = if nanos == 0 {
+            String::new()
+        } else {
+            let frac = format!("{nanos:09}");
+            format!(".{}", frac.trim_end_matches('0'))
+        };
+        let tz_part = if offset_secs == 0 {
+            "Z".to_string()
+        } else {
+            let sign = if offset_secs < 0 { '-' } else { '+' };
+            let abs = offset_secs.abs();
+            format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+        };
+        format!("{base}{frac_part}{tz_part}")
+    }
+}
+
+pub fn parse_go_rfc3339_nano(s: &str) -> Option<GoRfc3339Time> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let parse_2 = |slice: &[u8]| -> Option<u32> {
+        if slice.len() == 2 && slice[0].is_ascii_digit() && slice[1].is_ascii_digit() {
+            Some(((slice[0] - b'0') as u32) * 10 + ((slice[1] - b'0') as u32))
+        } else {
+            None
+        }
+    };
+    if !b[0..4].iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let year: i32 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
+    let month = parse_2(&b[5..7])?;
+    let day = parse_2(&b[8..10])?;
+    let nd = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+
+    let mut pos = 11usize;
+    let h_start = pos;
+    while pos < b.len() && pos - h_start < 2 && b[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == h_start || pos >= b.len() || b[pos] != b':' {
+        return None;
+    }
+    let hour: u32 = std::str::from_utf8(&b[h_start..pos]).ok()?.parse().ok()?;
+    if hour > 23 {
+        return None;
+    }
+    pos += 1; // ':'
+    if pos + 5 > b.len() || b[pos + 2] != b':' {
+        return None;
+    }
+    let minute = parse_2(&b[pos..pos + 2])?;
+    let second = parse_2(&b[pos + 3..pos + 5])?;
+    if minute > 59 || second > 59 {
+        return None;
+    }
+    pos += 5;
+
+    let mut nanos: u32 = 0;
+    if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
+        pos += 1;
+        let f_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac_len = pos - f_start;
+        if frac_len == 0 {
+            return None;
+        }
+        let take = frac_len.min(9);
+        let mut val: u32 = 0;
+        for &ch in &b[f_start..f_start + take] {
+            val = val * 10 + (ch - b'0') as u32;
+        }
+        for _ in take..9 {
+            val *= 10;
+        }
+        nanos = val;
+    }
+
+    let offset_secs: i32 = if pos + 1 == b.len() && b[pos] == b'Z' {
+        0
+    } else if pos + 6 == b.len() && (b[pos] == b'+' || b[pos] == b'-') && b[pos + 3] == b':' {
+        let sign = if b[pos] == b'-' { -1 } else { 1 };
+        let zh = parse_2(&b[pos + 1..pos + 3])?;
+        let zm = parse_2(&b[pos + 4..pos + 6])?;
+        if zh > 24 || zm > 99 {
+            return None;
+        }
+        sign * ((zh as i32) * 3600 + (zm as i32) * 60)
+    } else {
+        return None;
+    };
+
+    let local_ndt = nd.and_hms_nano_opt(hour, minute, second, nanos)?;
+    let utc_ndt = local_ndt.checked_sub_signed(chrono::TimeDelta::seconds(offset_secs as i64))?;
+    Some(GoRfc3339Time {
+        utc: DateTime::from_naive_utc_and_offset(utc_ndt, Utc),
+        offset_secs,
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,9 +502,9 @@ pub struct PutRequest<'a> {
     pub pending_documents: Vec<String>,
     #[serde(rename = "expectedRevision", default)]
     pub expected_revision: Option<String>,
-    #[serde(rename = "upsert", default)]
+    #[serde(rename = "upsert", default, deserialize_with = "null_as_default")]
     pub upsert: Vec<Upsert>,
-    #[serde(rename = "delete", default)]
+    #[serde(rename = "delete", default, deserialize_with = "null_as_default")]
     pub delete: Vec<String>,
     #[serde(skip)]
     pub on_tx_commit: Option<TxCommitHook<'a>>,
@@ -113,7 +533,7 @@ pub struct GetRequest {
 pub struct Snapshot {
     #[serde(rename = "revision", default)]
     pub revision: String,
-    #[serde(rename = "records", default)]
+    #[serde(rename = "records", default, deserialize_with = "null_as_default")]
     pub records: Vec<String>,
 }
 
@@ -139,7 +559,12 @@ pub struct Scope {
     pub workspace_id: Option<String>,
     #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    #[serde(rename = "sourceIds", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "sourceIds",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub source_ids: Vec<String>,
 }
 
@@ -175,7 +600,7 @@ pub struct WriteResult {
     pub revision: String,
     #[serde(rename = "document", default)]
     pub document: Reference,
-    #[serde(rename = "records", default)]
+    #[serde(rename = "records", default, deserialize_with = "null_as_default")]
     pub records: Vec<Reference>,
 }
 
@@ -202,7 +627,7 @@ pub struct RecordValue {
     pub date: Option<String>,
     #[serde(rename = "state", default)]
     pub state: String,
-    #[serde(rename = "data", default)]
+    #[serde(rename = "data", default, deserialize_with = "null_as_default")]
     pub data: BTreeMap<String, JsonValue>,
     #[serde(rename = "signals", default)]
     pub signals: i32,
@@ -212,7 +637,7 @@ pub struct RecordValue {
     pub created_at: String,
     #[serde(rename = "updatedAt", default)]
     pub updated_at: String,
-    #[serde(rename = "history", default)]
+    #[serde(rename = "history", default, deserialize_with = "null_as_default")]
     pub history: Vec<JsonValue>,
 }
 
@@ -240,7 +665,12 @@ pub struct Evidence {
     pub start: usize,
     #[serde(rename = "end", default)]
     pub end: usize,
-    #[serde(rename = "score", default, skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        rename = "score",
+        default,
+        skip_serializing_if = "is_zero_f64",
+        serialize_with = "serialize_go_f64"
+    )]
     pub score: f64,
 }
 
@@ -292,7 +722,12 @@ pub type SessionParent = SourceParent;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SourceSpec {
-    #[serde(rename = "parents", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "parents",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub parents: Vec<SourceParent>,
     #[serde(rename = "meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<BTreeMap<String, JsonValue>>,
@@ -344,7 +779,7 @@ pub struct RegisterSourceRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SourceList {
-    #[serde(rename = "sources", default)]
+    #[serde(rename = "sources", default, deserialize_with = "null_as_default")]
     pub sources: Vec<Source>,
     #[serde(rename = "revision", default)]
     pub revision: String,
@@ -386,7 +821,12 @@ pub struct SourceDocument {
     pub locator: String,
     #[serde(rename = "eventAt", default, skip_serializing_if = "String::is_empty")]
     pub event_at: String,
-    #[serde(rename = "supersedes", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "supersedes",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub supersedes: Vec<String>,
     #[serde(rename = "syntheticOrigin", default, skip_serializing_if = "String::is_empty")]
     pub synthetic_origin: String,
@@ -396,7 +836,7 @@ pub struct SourceDocument {
     pub generation: i32,
     #[serde(rename = "updatedAt", default)]
     pub updated_at: String,
-    #[serde(rename = "records", default)]
+    #[serde(rename = "records", default, deserialize_with = "null_as_default")]
     pub records: Vec<Reference>,
     #[serde(rename = "recordCount", default)]
     pub record_count: usize,
@@ -456,7 +896,12 @@ pub struct PutSourceDocumentRequest {
     pub locator: String,
     #[serde(rename = "eventAt", default, skip_serializing_if = "String::is_empty")]
     pub event_at: String,
-    #[serde(rename = "supersedes", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "supersedes",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub supersedes: Vec<String>,
     #[serde(rename = "ifVersion", default, skip_serializing_if = "String::is_empty")]
     pub if_version: String,
@@ -484,7 +929,7 @@ impl std::fmt::Debug for PutSourceDocumentRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceDocumentList {
-    #[serde(rename = "documents", default)]
+    #[serde(rename = "documents", default, deserialize_with = "null_as_default")]
     pub documents: Vec<SourceDocument>,
     #[serde(rename = "revision", default)]
     pub revision: String,
@@ -536,9 +981,9 @@ pub struct SourceManifest {
     pub source: Source,
     #[serde(rename = "revision", default)]
     pub revision: String,
-    #[serde(rename = "documents", default)]
+    #[serde(rename = "documents", default, deserialize_with = "null_as_default")]
     pub documents: Vec<SourceDocument>,
-    #[serde(rename = "streams", default)]
+    #[serde(rename = "streams", default, deserialize_with = "null_as_default")]
     pub streams: Vec<StreamState>,
 }
 
@@ -598,9 +1043,19 @@ pub struct SyncDocumentDelete {
 pub struct SyncSourceRequest {
     #[serde(rename = "sourceId", default)]
     pub source_id: String,
-    #[serde(rename = "upserts", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "upserts",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub upserts: Vec<PutSourceDocumentRequest>,
-    #[serde(rename = "deletes", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "deletes",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub deletes: Vec<SyncDocumentDelete>,
     #[serde(skip)]
     pub auto_create_source: Option<SourceSpec>,
@@ -624,9 +1079,9 @@ impl std::fmt::Debug for SyncSourceRequest {
 pub struct SyncSourceResult {
     #[serde(rename = "source", default)]
     pub source: Source,
-    #[serde(rename = "upserted", default)]
+    #[serde(rename = "upserted", default, deserialize_with = "null_as_default")]
     pub upserted: Vec<SourceDocument>,
-    #[serde(rename = "deleted", default)]
+    #[serde(rename = "deleted", default, deserialize_with = "null_as_default")]
     pub deleted: Vec<String>,
     #[serde(skip)]
     pub revision: String,
@@ -672,7 +1127,12 @@ pub struct AttachRecordsRequest {
     pub target_source_id: String,
     #[serde(rename = "originSourceId", default, skip_serializing_if = "String::is_empty")]
     pub origin_source_id: String,
-    #[serde(rename = "recordIds", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "recordIds",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub record_ids: Vec<String>,
     #[serde(rename = "attachmentId", default, skip_serializing_if = "String::is_empty")]
     pub attachment_id: String,
@@ -713,7 +1173,7 @@ pub struct ConversationMessage {
 pub struct ConversationRequest {
     #[serde(rename = "id", default, skip_serializing_if = "String::is_empty")]
     pub id: String,
-    #[serde(rename = "messages", default)]
+    #[serde(rename = "messages", default, deserialize_with = "null_as_default")]
     pub messages: Vec<ConversationMessage>,
     #[serde(rename = "sessionId", default)]
     pub session_id: String,
@@ -761,11 +1221,26 @@ pub struct Link {
 pub struct DerivedMetadata {
     #[serde(rename = "version", default)]
     pub version: i64,
-    #[serde(rename = "entities", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "entities",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub entities: Vec<String>,
-    #[serde(rename = "aliases", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "aliases",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub aliases: Vec<String>,
-    #[serde(rename = "links", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "links",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub links: Vec<Link>,
     #[serde(rename = "eventAt", default, skip_serializing_if = "String::is_empty")]
     pub event_at: String,
@@ -825,7 +1300,7 @@ pub struct IndexResult {
     pub policy: String,
     #[serde(rename = "revision", default)]
     pub revision: String,
-    #[serde(rename = "routes", default)]
+    #[serde(rename = "routes", default, deserialize_with = "null_as_default")]
     pub routes: BTreeMap<String, usize>,
     #[serde(rename = "indexed", default)]
     pub indexed: usize,
@@ -875,7 +1350,7 @@ pub struct EmbedStatus {
 pub struct QueryRequest {
     #[serde(rename = "revision", default)]
     pub revision: String,
-    #[serde(rename = "input", default)]
+    #[serde(rename = "input", default, deserialize_with = "null_as_default")]
     pub input: JsonMap<String, JsonValue>,
     #[serde(rename = "scope", default)]
     pub scope: Scope,
@@ -883,13 +1358,18 @@ pub struct QueryRequest {
     pub embedding: Option<EmbeddingConfig>,
     #[serde(rename = "index", default, skip_serializing_if = "Option::is_none")]
     pub index: Option<IndexPolicy>,
-    #[serde(rename = "candidateLimit", default, skip_serializing_if = "is_zero_usize")]
+    #[serde(
+        rename = "candidateLimit",
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_signed_usize_sentinel"
+    )]
     pub candidate_limit: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryResult {
-    #[serde(rename = "ids", default)]
+    #[serde(rename = "ids", default, deserialize_with = "null_as_default")]
     pub ids: Vec<String>,
     #[serde(rename = "expansion", default, skip_serializing_if = "Option::is_none")]
     pub expansion: Option<Vec<String>>,
@@ -909,7 +1389,7 @@ pub struct IndexItem {
     pub text: String,
     #[serde(rename = "date", default)]
     pub date: String,
-    #[serde(rename = "records", default)]
+    #[serde(rename = "records", default, deserialize_with = "null_as_default")]
     pub records: Vec<Reference>,
     #[serde(skip)]
     pub source_records: Vec<Reference>,
@@ -981,9 +1461,14 @@ pub struct Event {
     pub date: String,
     #[serde(rename = "text", default)]
     pub text: String,
-    #[serde(rename = "records", default)]
+    #[serde(rename = "records", default, deserialize_with = "null_as_default")]
     pub records: Vec<String>,
-    #[serde(rename = "entities", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "entities",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub entities: Vec<String>,
 }
 
@@ -995,13 +1480,18 @@ pub struct FactValue {
     pub value: String,
     #[serde(rename = "date", default)]
     pub date: String,
-    #[serde(rename = "records", default)]
+    #[serde(rename = "records", default, deserialize_with = "null_as_default")]
     pub records: Vec<String>,
     #[serde(rename = "conflict", default)]
     pub conflict: bool,
     #[serde(rename = "withdrawn", default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<bool>,
-    #[serde(rename = "entities", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "entities",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub entities: Vec<String>,
     #[serde(rename = "thread", default, skip_serializing_if = "String::is_empty")]
     pub thread: String,
@@ -1013,7 +1503,7 @@ pub struct Directive {
     pub text: String,
     #[serde(rename = "date", default)]
     pub date: String,
-    #[serde(rename = "records", default)]
+    #[serde(rename = "records", default, deserialize_with = "null_as_default")]
     pub records: Vec<String>,
     #[serde(rename = "thread", default, skip_serializing_if = "String::is_empty")]
     pub thread: String,
@@ -1023,15 +1513,15 @@ pub struct Directive {
 pub struct TimelineMemory {
     #[serde(rename = "threadSequence", default, skip_serializing_if = "is_zero_usize")]
     pub thread_sequence: usize,
-    #[serde(rename = "threads", default)]
+    #[serde(rename = "threads", default, deserialize_with = "null_as_default")]
     pub threads: Vec<Thread>,
-    #[serde(rename = "events", default)]
+    #[serde(rename = "events", default, deserialize_with = "null_as_default")]
     pub events: Vec<Event>,
-    #[serde(rename = "facts", default)]
+    #[serde(rename = "facts", default, deserialize_with = "null_as_default")]
     pub facts: BTreeMap<String, Vec<FactValue>>,
-    #[serde(rename = "factOrder", default)]
+    #[serde(rename = "factOrder", default, deserialize_with = "null_as_default")]
     pub fact_order: Vec<String>,
-    #[serde(rename = "directives", default)]
+    #[serde(rename = "directives", default, deserialize_with = "null_as_default")]
     pub directives: Vec<Directive>,
 }
 
@@ -1079,11 +1569,21 @@ pub struct TimelineState {
     pub mode: String,
     #[serde(rename = "watermark", default)]
     pub watermark: i64,
-    #[serde(rename = "pending", default)]
+    #[serde(rename = "pending", default, deserialize_with = "null_as_default")]
     pub pending: Vec<PendingRecord>,
-    #[serde(rename = "sourceProcessed", default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        rename = "sourceProcessed",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub source_processed: BTreeMap<String, SourceProgress>,
-    #[serde(rename = "sourceRanges", default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        rename = "sourceRanges",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub source_ranges: BTreeMap<String, SourceTimeRange>,
     #[serde(skip)]
     pub source_checkpoints: BTreeMap<String, i32>,
@@ -1171,11 +1671,26 @@ pub struct LinkBackfillRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsolidatedArtifacts {
-    #[serde(rename = "recordIds", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "recordIds",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub record_ids: Vec<String>,
-    #[serde(rename = "locators", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "locators",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub locators: Vec<String>,
-    #[serde(rename = "locatorHashes", default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        rename = "locatorHashes",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub locator_hashes: BTreeMap<String, String>,
 }
 
@@ -1213,11 +1728,21 @@ pub struct DependencyManifest {
     pub index_revision: String,
     #[serde(rename = "materialVersion", default)]
     pub material_version: String,
-    #[serde(rename = "members", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "members",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub members: Vec<DependencyMember>,
     #[serde(rename = "attachmentWatermark", default, skip_serializing_if = "is_zero_i64")]
     pub attachment_watermark: i64,
-    #[serde(rename = "coveredDeltaIds", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "coveredDeltaIds",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub covered_delta_ids: Vec<String>,
     #[serde(rename = "consolidationSig", default, skip_serializing_if = "String::is_empty")]
     pub consolidation_sig: String,
@@ -1281,7 +1806,12 @@ pub struct RedactedResultEnvelope {
     pub op_id: String,
     #[serde(rename = "resultVersion", default, skip_serializing_if = "String::is_empty")]
     pub result_version: String,
-    #[serde(rename = "sourceIds", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "sourceIds",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub source_ids: Vec<String>,
     #[serde(rename = "redactedAt", default)]
     pub redacted_at: String,
@@ -1321,7 +1851,12 @@ pub struct OperationSummary {
     pub state: String,
     #[serde(rename = "resultVersion", default, skip_serializing_if = "String::is_empty")]
     pub result_version: String,
-    #[serde(rename = "settledWatermarks", default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        rename = "settledWatermarks",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub settled_watermarks: BTreeMap<String, String>,
     #[serde(rename = "error", default, skip_serializing_if = "String::is_empty")]
     pub error: String,
@@ -1345,9 +1880,14 @@ pub struct OperationStatus {
     pub result_version: String,
     #[serde(rename = "writeReceiptId", default, skip_serializing_if = "String::is_empty")]
     pub write_receipt_id: String,
-    #[serde(rename = "settledWatermarks", default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        rename = "settledWatermarks",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub settled_watermarks: BTreeMap<String, String>,
-    #[serde(rename = "steps", default)]
+    #[serde(rename = "steps", default, deserialize_with = "null_as_default")]
     pub steps: Vec<OperationStep>,
     #[serde(rename = "error", default, skip_serializing_if = "String::is_empty")]
     pub error: String,
@@ -1441,22 +1981,38 @@ pub struct StorageReport {
     pub action: String,
     #[serde(rename = "dataDir", default)]
     pub data_dir: String,
-    #[serde(rename = "tenants", default)]
+    #[serde(rename = "tenants", default, deserialize_with = "null_as_default")]
     pub tenants: Vec<TenantStorageSummary>,
     #[serde(rename = "modelCalls", default)]
     pub model_calls: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordLine {
+    #[serde(rename = "role", default)]
     pub role: String,
-    pub offset: usize,
+    #[serde(rename = "continued", default, skip_serializing_if = "is_false")]
+    pub continued: bool,
+    #[serde(rename = "text", default)]
+    pub text: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredRecord {
-    pub content: String,
+    #[serde(rename = "ID", alias = "id", default)]
+    pub id: String,
+    #[serde(rename = "Date", alias = "date", default)]
+    pub date: String,
+    #[serde(rename = "Session", alias = "session", default)]
     pub session: String,
+    #[serde(rename = "Text", alias = "text", default)]
+    pub text: String,
+    #[serde(
+        rename = "Lines",
+        alias = "lines",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub lines: Vec<RecordLine>,
 }
 

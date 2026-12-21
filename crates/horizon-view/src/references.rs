@@ -146,7 +146,7 @@ impl ViewStore {
             true,
             |_spec| Ok(snap.clone()),
         )?;
-        let mut conn = self.db.lock();
+        let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let rv = sv.commit_publish_tx(&tx, "", 32)?;
         tx.commit()?;

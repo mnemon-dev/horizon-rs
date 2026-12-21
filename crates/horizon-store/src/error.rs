@@ -23,11 +23,11 @@ pub enum StoreError {
     #[error("source or document changed; reload before saving")]
     SourceConflict,
 
-    #[error("stream byte offset does not match committed watermark")]
-    StreamOffsetMismatch,
+    #[error("stream byte offset does not match committed watermark{0}")]
+    StreamOffsetMismatch(String),
 
-    #[error("stream prefix digest changed; sync required")]
-    StreamPrefixMismatch,
+    #[error("stream prefix digest changed; sync required{0}")]
+    StreamPrefixMismatch(String),
 
     #[error("operation not found")]
     OpNotFound,
@@ -114,11 +114,11 @@ impl StoreError {
     }
 
     pub fn is_stream_offset_mismatch(&self) -> bool {
-        matches!(self, Self::StreamOffsetMismatch)
+        matches!(self, Self::StreamOffsetMismatch(_))
     }
 
     pub fn is_stream_prefix_mismatch(&self) -> bool {
-        matches!(self, Self::StreamPrefixMismatch)
+        matches!(self, Self::StreamPrefixMismatch(_))
     }
 
     pub fn is_op_not_found(&self) -> bool {
