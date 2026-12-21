@@ -59,4 +59,4 @@ export HORIZON_API_KEY="$(./mnemon-horizon admin token)"
 
 ## 许可证
 
-使用 Apache-2.0 许可证（`LICENSE`）。第三方声明见 `LICENSE.v8` 和 `LICENSE.memory-agent`。
+使用 GPL-3.0 许可证（`LICENSE`）。

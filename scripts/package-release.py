@@ -7,8 +7,8 @@ mneko/scripts/mnemon-release/main.go and mnemon/.goreleaser.yml:
       flat root entry `mnemon-horizon` (mode 0755, TypeReg, no `./` prefix)
   - windows:        mnemon-horizon_<version>_windows_<arch>.zip
       flat root entry `mnemon-horizon.exe` (ZIP_DEFLATED, no `./` prefix)
-  - bundled docs & licenses:
-      LICENSE, LICENSE.v8, LICENSE.memory-agent, README.md,
+  - bundled docs & license:
+      LICENSE, README.md,
       docs/*.md stripped to archive root, and docs/zh/*.md under zh/*.md.
 """
 
@@ -31,8 +31,6 @@ ZIP_FIXED_DATETIME = (1980, 1, 1, 0, 0, 0)
 
 ROOT_DOC_FILES = (
     "LICENSE",
-    "LICENSE.v8",
-    "LICENSE.memory-agent",
     "README.md",
 )
 

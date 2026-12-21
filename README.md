@@ -47,4 +47,4 @@ Verify the binary version:
 
 Copyright 2026 Grivn and Mnemon contributors.
 
-Licensed under [Apache-2.0](LICENSE). Bundled third-party notices are provided in [LICENSE.v8](LICENSE.v8) and [LICENSE.memory-agent](LICENSE.memory-agent).
+Licensed under [GPL-3.0](LICENSE).

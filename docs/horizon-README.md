@@ -59,4 +59,4 @@ See the [v1 HTTP and CLI reference](horizon-v1-abi.md) for permissions and the [
 
 ## License
 
-Apache-2.0 (`LICENSE`). Bundled third-party notices are in `LICENSE.v8` and `LICENSE.memory-agent`.
+GPL-3.0 (`LICENSE`).
