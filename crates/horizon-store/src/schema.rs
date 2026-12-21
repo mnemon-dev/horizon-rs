@@ -10,11 +10,34 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+pub(crate) fn set_path_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
+pub(crate) fn set_file_mode(file: &fs::File, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, mode);
+    }
+}
 
 pub const SCHEMA_MIGRATIONS_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS schema_migrations(
@@ -265,7 +288,7 @@ pub(crate) fn write_storage_manifest(dir: &Path, mut m: StorageManifest) -> Stor
     let raw = serde_json::to_vec_pretty(&m)?;
     let tmp = dir.join(format!("{STORAGE_MANIFEST_NAME}.tmp"));
     fs::write(&tmp, &raw)?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    set_path_mode(&tmp, 0o600);
     fs::rename(&tmp, dir.join(STORAGE_MANIFEST_NAME))?;
     Ok(())
 }
@@ -519,7 +542,9 @@ impl std::ops::Deref for ReadHandle<'_> {
 
 #[derive(Clone, Copy)]
 struct FileStamp {
+    #[cfg(unix)]
     dev: u64,
+    #[cfg(unix)]
     ino: u64,
     size: u64,
     mtime: Option<SystemTime>,
@@ -528,23 +553,37 @@ struct FileStamp {
 impl FileStamp {
     fn capture(path: &Path) -> std::io::Result<Self> {
         let meta = fs::metadata(path)?;
-        Ok(Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.len(),
-            mtime: meta.modified().ok(),
-        })
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size: meta.len(),
+                mtime: meta.modified().ok(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                size: meta.len(),
+                mtime: meta.modified().ok(),
+            })
+        }
     }
 
     fn verify(&self, path: &Path) -> StoreResult<()> {
         let Ok(now) = fs::metadata(path) else {
             return Err(StoreError::Changed);
         };
-        if now.dev() != self.dev
-            || now.ino() != self.ino
-            || now.len() != self.size
-            || now.modified().ok() != self.mtime
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::MetadataExt;
+            if now.dev() != self.dev || now.ino() != self.ino {
+                return Err(StoreError::Changed);
+            }
+        }
+        if now.len() != self.size || now.modified().ok() != self.mtime {
             return Err(StoreError::Changed);
         }
         Ok(())
@@ -1379,14 +1418,14 @@ pub fn open_unified(directory: impl AsRef<Path>, readonly: bool) -> StoreResult<
     let path = abs_dir.join(HORIZON_DB_NAME);
     if !readonly {
         fs::create_dir_all(&abs_dir)?;
-        let _ = fs::set_permissions(&abs_dir, fs::Permissions::from_mode(0o700));
+        set_path_mode(&abs_dir, 0o700);
         if !path_exists(&path) {
             if let Ok(f) = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
             {
-                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                set_file_mode(&f, 0o600);
             }
         }
     }
@@ -1442,7 +1481,7 @@ pub fn open(directory: impl AsRef<Path>, readonly: bool) -> StoreResult<Store> {
     let abs_dir = abs_path(dir)?;
     if !readonly {
         fs::create_dir_all(&abs_dir)?;
-        let _ = fs::set_permissions(&abs_dir, fs::Permissions::from_mode(0o700));
+        set_path_mode(&abs_dir, 0o700);
     }
     let path = abs_dir.join(RECORDS_DB_NAME);
     let mut conn = open_records_conn(&path, readonly)?;
@@ -1531,7 +1570,7 @@ pub fn open_overlay(path: impl AsRef<Path>, readonly: bool) -> StoreResult<Overl
     let is_unified_file = p.file_name().and_then(|s| s.to_str()) == Some(HORIZON_DB_NAME);
     if !readonly && !path_exists(p) {
         if let Ok(f) = fs::OpenOptions::new().write(true).create_new(true).open(p) {
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            set_file_mode(&f, 0o600);
         }
     }
     let mut conn = if is_unified_file {
@@ -2122,7 +2161,7 @@ impl Store {
                 .create_new(true)
                 .open(&path)
             {
-                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                set_file_mode(&f, 0o600);
             }
         }
         if self.readonly && self.unchanged.is_some() {

@@ -1,5 +1,6 @@
 /target/
 /.cargo-targets/
+/dist/
 .DS_Store
 *.db
 *.db-wal

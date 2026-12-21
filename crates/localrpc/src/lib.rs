@@ -2,24 +2,40 @@
 //! It has no storage or policy.
 
 use anyhow::{anyhow, Result};
-use parking_lot::Mutex;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 
+#[cfg(unix)]
+use parking_lot::Mutex;
+#[cfg(unix)]
+use serde_json::json;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener as StdUnixListener;
+#[cfg(unix)]
+use std::time::Duration;
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use tokio::sync::Semaphore;
+
+#[cfg(unix)]
 const INITIAL_READ_BUF: usize = 64 << 10;
+#[cfg(unix)]
 const MAX_FRAME_BYTES: usize = 2usize << 30; // 2 GiB bound matching Go's `scanner.Buffer(..., 2<<30)`
+#[cfg(unix)]
 const MAX_CONCURRENT_CONNS: usize = 16;
+#[cfg(unix)]
 const READ_DEADLINE: Duration = Duration::from_secs(5 * 60);
+#[cfg(unix)]
 const WRITE_DEADLINE: Duration = Duration::from_secs(31 * 60);
 
 /// Cooperative cancellation token usable from both sync and async callers.
@@ -60,7 +76,72 @@ impl CancelToken {
 
 pub type HandlerFn = dyn Fn(&CancelToken, &[u8]) -> Result<Value> + Send + Sync;
 
+#[cfg(not(unix))]
+pub struct Server {
+    path: PathBuf,
+    closed: AtomicBool,
+}
+
+#[cfg(not(unix))]
+pub fn listen(path: impl AsRef<Path>) -> Result<Server> {
+    Server::listen(path)
+}
+
+#[cfg(not(unix))]
+impl Server {
+    pub fn listen(path: impl AsRef<Path>) -> Result<Server> {
+        let path_ref = path.as_ref();
+        if path_ref.as_os_str().is_empty() {
+            return Err(anyhow!("socket path is required"));
+        }
+        match fs::symlink_metadata(path_ref) {
+            Ok(_) => {
+                return Err(anyhow!(
+                    "socket path already exists: {}",
+                    path_ref.display()
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Err(anyhow!(
+            "unix domain sockets are not supported on {}",
+            std::env::consts::OS
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn serve<H>(&self, cancel: &CancelToken, _handler: H) -> Result<()>
+    where
+        H: Fn(&CancelToken, &[u8]) -> Result<Value> + Send + Sync + 'static,
+    {
+        if self.closed.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+            return Err(anyhow!("use of closed network connection"));
+        }
+        Ok(())
+    }
+
+    pub async fn serve_async<H>(&self, cancel: &CancelToken, _handler: H) -> Result<()>
+    where
+        H: Fn(&CancelToken, &[u8]) -> Result<Value> + Send + Sync + 'static,
+    {
+        if self.closed.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+            return Err(anyhow!("use of closed network connection"));
+        }
+        Ok(())
+    }
+}
+
 /// Bounded local NDJSON Unix socket server.
+#[cfg(unix)]
 pub struct Server {
     path: PathBuf,
     listener: Mutex<Option<StdUnixListener>>,
@@ -68,6 +149,7 @@ pub struct Server {
     unlinked: Arc<AtomicBool>,
 }
 
+#[cfg(unix)]
 fn unlink_once(path: &Path, unlinked: &AtomicBool) {
     if !unlinked.swap(true, Ordering::SeqCst) {
         let _ = fs::remove_file(path);
@@ -76,10 +158,12 @@ fn unlink_once(path: &Path, unlinked: &AtomicBool) {
 
 /// Listen creates and binds a Unix domain socket at `path` with mode `0600`.
 /// Fails if `path` is empty or already exists (via `lstat` / `symlink_metadata`).
+#[cfg(unix)]
 pub fn listen(path: impl AsRef<Path>) -> Result<Server> {
     Server::listen(path)
 }
 
+#[cfg(unix)]
 impl Server {
     pub fn listen(path: impl AsRef<Path>) -> Result<Server> {
         let path_ref = path.as_ref();
@@ -194,6 +278,7 @@ impl Server {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Server {
     fn drop(&mut self) {
         self.close_token.cancel();
@@ -202,6 +287,7 @@ impl Drop for Server {
     }
 }
 
+#[cfg(unix)]
 async fn serve_loop(
     std_listener: StdUnixListener,
     path: PathBuf,
@@ -287,6 +373,7 @@ async fn serve_loop(
     result
 }
 
+#[cfg(unix)]
 async fn serve_connection(
     stream: UnixStream,
     serve_cancel: CancelToken,
@@ -356,6 +443,7 @@ async fn serve_connection(
     }
 }
 
+#[cfg(unix)]
 async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     out: &mut Vec<u8>,
@@ -392,7 +480,7 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader as StdBufReader, Write};

@@ -2,8 +2,8 @@ use crate::error::{StoreError, StoreResult};
 use crate::schema::{
     business_schema_version, initialize_unified_conn, is_unified_dir, is_wal_file, make_reference,
     open_reader_db, open_unified_writer_conn, overlay_path, path_exists,
-    project_records_to_hz_in_tx, read_storage_manifest, scope_key, sql_placeholders,
-    write_storage_manifest, InternalRecord,
+    project_records_to_hz_in_tx, read_storage_manifest, scope_key, set_file_mode, set_path_mode,
+    sql_placeholders, write_storage_manifest, InternalRecord,
 };
 use crate::timelines_ops::{compare_event_at, current_fact_index};
 use crate::types::{
@@ -20,7 +20,6 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -129,7 +128,7 @@ fn archive_sqlite_file(src_path: &Path, suffix: &str) -> StoreResult<()> {
     fs::rename(src_path, &dst_path)?;
     let _ = fs::remove_file(format!("{}-wal", src_path.display()));
     let _ = fs::remove_file(format!("{}-shm", src_path.display()));
-    let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o600));
+    set_path_mode(&dst_path, 0o600);
     Ok(())
 }
 
@@ -186,7 +185,7 @@ fn init_unified_file(path: &Path) -> StoreResult<Connection> {
             .write(true)
             .create_new(true)
             .open(path)?;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        set_file_mode(&f, 0o600);
     }
     let mut conn = open_unified_writer_conn(path, false)?;
     initialize_unified_conn(&mut conn)?;
@@ -1804,7 +1803,7 @@ pub fn migrate_storage(data_dir: impl AsRef<Path>) -> StoreResult<StorageReport>
             remove_sqlite_files(&tmp_path);
             return Err(e.into());
         }
-        let _ = fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600));
+        set_path_mode(&final_path, 0o600);
 
         for legacy in [
             rec_path,

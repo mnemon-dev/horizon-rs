@@ -1,0 +1,437 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Workspace Test Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        run: RUSTFLAGS="-D warnings" cargo test --locked --workspace
+
+  build-unix:
+    name: Build ${{ matrix.os_name }}_${{ matrix.arch_name }}
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_name: darwin
+            arch_name: amd64
+            target: x86_64-apple-darwin
+            runner: macos-latest
+            use_zig: false
+          - os_name: darwin
+            arch_name: arm64
+            target: aarch64-apple-darwin
+            runner: macos-latest
+            use_zig: false
+          - os_name: linux
+            arch_name: amd64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            use_zig: false
+          - os_name: linux
+            arch_name: arm64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-latest
+            use_zig: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+          if [ -z "$VERSION" ]; then
+            echo "Resolved empty version from $RAW_TAG" >&2
+            exit 1
+          fi
+          echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl-tools (linux_amd64)
+        if: matrix.os_name == 'linux' && !matrix.use_zig
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools binutils
+
+      - name: Set up Zig 0.13.0 (linux_arm64)
+        if: matrix.use_zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild (linux_arm64)
+        if: matrix.use_zig
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build mnemon-horizon (${{ matrix.target }})
+        env:
+          MNEMON_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if [ "${{ matrix.use_zig }}" = "true" ]; then
+            cargo zigbuild --locked --release --target "${{ matrix.target }}" --bin mnemon-horizon
+          else
+            cargo build --locked --release --target "${{ matrix.target }}" --bin mnemon-horizon
+          fi
+
+      - name: Verify macOS Mach-O linkage and smoke test
+        if: matrix.os_name == 'darwin'
+        run: |
+          BIN="target/${{ matrix.target }}/release/mnemon-horizon"
+          file "$BIN"
+          otool -L "$BIN"
+
+          python3 - "$BIN" "${{ matrix.arch_name }}" <<'PY'
+          import subprocess, sys
+          bin_path, arch = sys.argv[1], sys.argv[2]
+          file_out = subprocess.check_output(["file", bin_path], text=True)
+          expected_arch = "x86_64" if arch == "amd64" else "arm64"
+          assert expected_arch in file_out, f"Expected {expected_arch} in file output: {file_out}"
+
+          otool_out = subprocess.check_output(["otool", "-L", bin_path], text=True)
+          lines = [line.strip() for line in otool_out.splitlines()[1:] if line.strip()]
+          assert lines, f"Unexpected empty otool -L output: {otool_out}"
+          forbidden = ("/opt/homebrew", "/usr/local", "libsqlite", "libssl", "libcrypto", "liblzma", "libbz2", "libzstd")
+          for line in lines:
+              dylib = line.split(" (", 1)[0].strip()
+              for bad in forbidden:
+                  assert bad not in dylib, f"Forbidden dynamic library dependency: {dylib}"
+              assert dylib.startswith(("/usr/lib/", "/System/Library/")), f"Non-Apple dynamic library linked: {dylib}"
+          print(f"Verified macOS {arch} binary links only Apple system libraries ({len(lines)} entries).")
+          PY
+
+          if [ "${{ matrix.arch_name }}" = "arm64" ]; then
+            VER_OUT="$("$BIN" --version)"
+            test "$VER_OUT" = "mnemon-horizon version ${{ steps.meta.outputs.version }}"
+
+            root="$(mktemp -d)"
+            env -i PATH="$PATH" HOME="$root" "$BIN" write \
+              "All tenant state lives in unified horizon.db under WAL mode." \
+              --source project-notes --id adr-001 --role document \
+              --locator file:adr-001 --title "SQLite WAL Mode" \
+              --local --data-root "$root/data" --state-dir "$root/state" --user-id demo
+            env -i PATH="$PATH" HOME="$root" "$BIN" search \
+              "unified horizon.db WAL" --source project-notes \
+              --local --data-root "$root/data" --state-dir "$root/state" --user-id demo
+            env -i PATH="$PATH" HOME="$root" "$BIN" op last \
+              --local --data-root "$root/data" --state-dir "$root/state" --user-id demo
+          fi
+
+      - name: Verify static musl ELF and Alpine 3.21 smoke test
+        if: matrix.os_name == 'linux'
+        run: |
+          BIN="target/${{ matrix.target }}/release/mnemon-horizon"
+          file "$BIN"
+          readelf -h "$BIN"
+          readelf -d "$BIN"
+
+          if [ "${{ matrix.arch_name }}" = "amd64" ]; then
+            readelf -h "$BIN" | grep -q "Advanced Micro Devices X86-64"
+          else
+            readelf -h "$BIN" | grep -q "AArch64"
+          fi
+
+          if readelf -d "$BIN" | grep -q "(NEEDED)"; then
+            echo "ERROR: Expected static musl ELF with zero NEEDED shared libraries!" >&2
+            readelf -d "$BIN" >&2
+            exit 1
+          fi
+
+          if [ "${{ matrix.arch_name }}" = "amd64" ]; then
+            docker run --rm \
+              -v "$PWD/$BIN:/usr/local/bin/mnemon-horizon:ro" \
+              alpine:3.21 sh -euxc '
+                ver="$(mnemon-horizon --version)"
+                test "$ver" = "mnemon-horizon version ${{ steps.meta.outputs.version }}"
+                root="$(mktemp -d)"
+                env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$root" mnemon-horizon write \
+                  "All tenant state lives in unified horizon.db under WAL mode." \
+                  --source project-notes --id adr-001 --role document \
+                  --locator file:adr-001 --title "SQLite WAL Mode" \
+                  --local --data-root "$root/data" --state-dir "$root/state" --user-id demo
+                env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$root" mnemon-horizon search \
+                  "unified horizon.db WAL" --source project-notes \
+                  --local --data-root "$root/data" --state-dir "$root/state" --user-id demo
+                env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$root" mnemon-horizon op last \
+                  --local --data-root "$root/data" --state-dir "$root/state" --user-id demo
+              '
+          fi
+
+      - name: Package release archive
+        run: |
+          python3 scripts/package-release.py \
+            --version "${{ steps.meta.outputs.version }}" \
+            --os "${{ matrix.os_name }}" \
+            --arch "${{ matrix.arch_name }}" \
+            --binary "target/${{ matrix.target }}/release/mnemon-horizon" \
+            --out-dir dist
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os_name }}-${{ matrix.arch_name }}
+          path: dist/mnemon-horizon_${{ steps.meta.outputs.version }}_${{ matrix.os_name }}_${{ matrix.arch_name }}.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build windows_${{ matrix.arch_name }}
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch_name: amd64
+            target: x86_64-pc-windows-msvc
+          - arch_name: arm64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          $rawTag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $version = $rawTag.TrimStart("v")
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Resolved empty version from $rawTag"
+          }
+          "tag=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Ensure MSVC ARM64 build tools are installed
+        if: matrix.arch_name == 'arm64'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = (& $vswhere -latest -products * -property installationPath).Trim()
+          $arm64Cl = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "cl.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "Hostx64\\arm64\\cl\.exe$" }
+          if (-not $arm64Cl) {
+            Write-Host "Installing Microsoft.VisualStudio.Component.VC.Tools.ARM64 into $vsPath..."
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            $proc = Start-Process -FilePath $installer -ArgumentList @(
+              "modify",
+              "--installPath", $vsPath,
+              "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+              "--quiet",
+              "--norestart",
+              "--nocache"
+            ) -Wait -PassThru
+            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+              throw "vs_installer exited with code $($proc.ExitCode)"
+            }
+          } else {
+            Write-Host "Found preinstalled ARM64 cl.exe: $($arm64Cl[0].FullName)"
+          }
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build static-CRT mnemon-horizon.exe (${{ matrix.target }})
+        shell: pwsh
+        env:
+          MNEMON_VERSION: ${{ steps.meta.outputs.version }}
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --locked --release --target "${{ matrix.target }}" --bin mnemon-horizon
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+      - name: Verify PE32+ imports and smoke test (windows_${{ matrix.arch_name }})
+        shell: pwsh
+        run: |
+          $bin = "target\${{ matrix.target }}\release\mnemon-horizon.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = (& $vswhere -latest -products * -property installationPath).Trim()
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if ($dumpbin) {
+            $imports = & $dumpbin /dependents $bin
+            Write-Host ($imports | Out-String)
+            foreach ($bad in @("vcruntime", "msvcp", "ucrtbase", "sqlite", "lzma", "bz2", "zstd", "ssl", "crypto")) {
+              if (($imports | Out-String) -match $bad) {
+                throw "Forbidden DLL dependency matching '$bad' found in $bin"
+              }
+            }
+          }
+
+          if ("${{ matrix.arch_name }}" -eq "amd64") {
+            $ver = (& $bin --version).Trim()
+            if ($ver -ne "mnemon-horizon version ${{ steps.meta.outputs.version }}") {
+              throw "Unexpected version output: $ver"
+            }
+
+            $root = Join-Path ([System.IO.Path]::GetTempPath()) ("hz-rel-" + [guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            & $bin write `
+              "All tenant state lives in unified horizon.db under WAL mode." `
+              --source project-notes --id adr-001 --role document `
+              --locator file:adr-001 --title "SQLite WAL Mode" `
+              --local --data-root "$root\data" --state-dir "$root\state" --user-id demo
+            if ($LASTEXITCODE -ne 0) { throw "write smoke test failed" }
+
+            & $bin search `
+              "unified horizon.db WAL" --source project-notes `
+              --local --data-root "$root\data" --state-dir "$root\state" --user-id demo
+            if ($LASTEXITCODE -ne 0) { throw "search smoke test failed" }
+
+            & $bin op last `
+              --local --data-root "$root\data" --state-dir "$root\state" --user-id demo
+            if ($LASTEXITCODE -ne 0) { throw "op last smoke test failed" }
+          }
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          python scripts/package-release.py `
+            --version "${{ steps.meta.outputs.version }}" `
+            --os windows `
+            --arch "${{ matrix.arch_name }}" `
+            --binary "target/${{ matrix.target }}/release/mnemon-horizon.exe" `
+            --out-dir dist
+          if ($LASTEXITCODE -ne 0) { throw "package-release.py failed" }
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.arch_name }}
+          path: dist/mnemon-horizon_${{ steps.meta.outputs.version }}_windows_${{ matrix.arch_name }}.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-unix, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+          echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download all 6 platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify checksums.txt
+        run: |
+          python3 - "${{ steps.meta.outputs.version }}" <<'PY'
+          import hashlib
+          from pathlib import Path
+          import sys
+
+          version = sys.argv[1]
+          dist = Path("dist")
+          expected = sorted([
+              f"mnemon-horizon_{version}_darwin_amd64.tar.gz",
+              f"mnemon-horizon_{version}_darwin_arm64.tar.gz",
+              f"mnemon-horizon_{version}_linux_amd64.tar.gz",
+              f"mnemon-horizon_{version}_linux_arm64.tar.gz",
+              f"mnemon-horizon_{version}_windows_amd64.zip",
+              f"mnemon-horizon_{version}_windows_arm64.zip",
+          ])
+          actual = sorted(p.name for p in dist.iterdir() if p.is_file() and p.name != "checksums.txt")
+          if actual != expected:
+              raise SystemExit(f"Archive set mismatch!\nExpected: {expected}\nActual:   {actual}")
+
+          lines = []
+          for name in expected:
+              digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+              lines.append(f"{digest}  {name}\n")
+
+          checksums_path = dist / "checksums.txt"
+          checksums_path.write_text("".join(lines), encoding="utf-8")
+          print("Generated checksums.txt:")
+          print(checksums_path.read_text(encoding="utf-8"), end="")
+          PY
+
+          (cd dist && sha256sum -c checksums.txt)
+
+      - name: Publish GitHub Release (${{ steps.meta.outputs.tag }})
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --notes "Mnemon Horizon $TAG standalone 6-platform static release."
+          fi
+          gh release view "$TAG" --json tagName,assets

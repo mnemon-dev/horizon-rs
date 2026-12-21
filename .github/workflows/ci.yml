@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Linux Test & Quickstart
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        run: RUSTFLAGS="-D warnings" cargo test --locked --workspace
+
+      - name: Build release binary and run smoke checks
+        run: |
+          MNEMON_VERSION="1.0.0" cargo build --locked --release --bin mnemon-horizon
+          test "$(./target/release/mnemon-horizon --version)" = "mnemon-horizon version 1.0.0"
+
+          root="$(mktemp -d)"
+          env -i PATH="$PATH" HOME="$root" ./target/release/mnemon-horizon write \
+            "All tenant state lives in unified horizon.db under WAL mode." \
+            --source project-notes --id adr-001 --role document \
+            --locator file:adr-001 --title "SQLite WAL Mode" \
+            --local --data-root "$root/data" --state-dir "$root/state" --user-id demo
+          env -i PATH="$PATH" HOME="$root" ./target/release/mnemon-horizon search \
+            "unified horizon.db WAL" --source project-notes \
+            --local --data-root "$root/data" --state-dir "$root/state" --user-id demo
+          env -i PATH="$PATH" HOME="$root" ./target/release/mnemon-horizon op last \
+            --local --data-root "$root/data" --state-dir "$root/state" --user-id demo
+
+          python3 scripts/package-release.py \
+            --version 1.0.0 \
+            --os linux \
+            --arch amd64 \
+            --binary target/release/mnemon-horizon \
+            --out-dir dist
+
+  windows:
+    name: Windows Build & Smoke Check
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check all workspace targets with -D warnings
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-D warnings"
+          cargo test --locked --workspace --no-run
+
+      - name: Build static-CRT Windows binary and run smoke test
+        shell: pwsh
+        run: |
+          $env:MNEMON_VERSION = "1.0.0"
+          $env:RUSTFLAGS = "-D warnings -C target-feature=+crt-static"
+          cargo build --locked --release --bin mnemon-horizon
+
+          $ver = (& .\target\release\mnemon-horizon.exe --version).Trim()
+          if ($ver -ne "mnemon-horizon version 1.0.0") {
+            throw "Unexpected version output: $ver"
+          }
+
+          $root = Join-Path ([System.IO.Path]::GetTempPath()) ("hz-ci-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          & .\target\release\mnemon-horizon.exe write `
+            "All tenant state lives in unified horizon.db under WAL mode." `
+            --source project-notes --id adr-001 --role document `
+            --locator file:adr-001 --title "SQLite WAL Mode" `
+            --local --data-root "$root\data" --state-dir "$root\state" --user-id demo
+          if ($LASTEXITCODE -ne 0) { throw "write failed" }
+
+          & .\target\release\mnemon-horizon.exe search `
+            "unified horizon.db WAL" --source project-notes `
+            --local --data-root "$root\data" --state-dir "$root\state" --user-id demo
+          if ($LASTEXITCODE -ne 0) { throw "search failed" }
+
+          & .\target\release\mnemon-horizon.exe op last `
+            --local --data-root "$root\data" --state-dir "$root\state" --user-id demo
+          if ($LASTEXITCODE -ne 0) { throw "op last failed" }
+
+          python scripts/package-release.py `
+            --version 1.0.0 `
+            --os windows `
+            --arch amd64 `
+            --binary target/release/mnemon-horizon.exe `
+            --out-dir dist
+          if ($LASTEXITCODE -ne 0) { throw "package-release.py failed" }
