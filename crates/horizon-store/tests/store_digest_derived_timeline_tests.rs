@@ -1502,8 +1502,7 @@ fn test_digest_append_to_emptied_store_verbatim_ts_golden_reopen_and_errors() {
 
     // 3. TS Golden fast-path fixture (`mnemon/internal/horizon/store/testdata/golden.json`)
     {
-        let golden_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../mnemon/internal/horizon/store/testdata/golden.json");
+        let golden_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/golden.json");
         let raw_golden = fs::read_to_string(&golden_path).expect("read golden.json");
         let fixture: JsonValue = serde_json::from_str(&raw_golden).expect("parse golden.json");
         let want_rev = fixture["revision"].as_str().unwrap();

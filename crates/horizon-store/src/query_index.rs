@@ -3648,8 +3648,7 @@ mod tests {
 
     #[test]
     fn test_go_golden_fixtures_if_present() {
-        let testdata = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../mnemon/internal/horizon/store/testdata");
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
         let golden_path = testdata.join("golden.json");
         let rounding_path = testdata.join("bm25-rounding.json");
         if !golden_path.exists() || !rounding_path.exists() {

@@ -704,8 +704,7 @@ fn test_prepared_lexical_remainder_uses_whole_candidate_statistics() {
 
 #[test]
 fn test_ts_golden_and_multiterm_rounding_warm_cache_without_fts_and_prefix_1() {
-    let testdata = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../mnemon/internal/horizon/store/testdata");
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
     let golden_path = testdata.join("golden.json");
     let rounding_path = testdata.join("bm25-rounding.json");
     assert!(

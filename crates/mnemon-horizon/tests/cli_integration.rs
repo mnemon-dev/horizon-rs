@@ -530,11 +530,11 @@ async fn test_preflight_local_journal_recovery_on_dropped_connection() {
     assert!(!got_op_id.is_empty(), "expected auto-generated opId");
 
     let j_path = state_dir.path.join(OPS_JOURNAL_FILE_NAME);
-    let meta = fs::metadata(&j_path).expect("journal exists");
+    let _meta = fs::metadata(&j_path).expect("journal exists");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(_meta.permissions().mode() & 0o777, 0o600);
     }
     let j_str = fs::read_to_string(&j_path).unwrap();
     assert!(j_str.contains(&got_op_id));

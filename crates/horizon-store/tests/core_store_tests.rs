@@ -53,15 +53,7 @@ fn sample_upsert(id: &str, content: &str) -> Upsert {
 }
 
 fn golden_fixture_path() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("mnemon/internal/horizon/store/testdata/golden.json")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/golden.json")
 }
 
 #[test]
