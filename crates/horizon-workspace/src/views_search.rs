@@ -13,7 +13,7 @@ use horizon_view::{
     CURRENT_DELIVERY_POLICY_VERSION,
 };
 use serde::Deserialize;
-use serde_json::{json, Value as JsonValue};
+use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
 use crate::error::{view_error, WorkspaceError};
@@ -546,12 +546,21 @@ impl Server {
             return view_error(&WorkspaceError::Retrieve(RetrieveError::NoModelConfigured));
         }
 
-        let canonical_payload = json!({
-            "route": "refresh",
-            "id": parsed.id,
-            "scope": scope_key(parsed.scope),
-            "expectedRevision": parsed.expected_revision,
-        });
+        #[derive(serde::Serialize)]
+        struct CanonicalViewRefreshPayload {
+            #[serde(rename = "expectedRevision")]
+            expected_revision: String,
+            id: String,
+            route: &'static str,
+            scope: String,
+        }
+
+        let canonical_payload = CanonicalViewRefreshPayload {
+            expected_revision: parsed.expected_revision.clone(),
+            id: parsed.id.clone(),
+            route: "refresh",
+            scope: scope_key(parsed.scope),
+        };
         let view_id = parsed.id;
         let expected_rev = parsed.expected_revision;
         let include_op = !op_id.is_empty();

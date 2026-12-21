@@ -224,21 +224,52 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn clean_lexical(path: &Path) -> PathBuf {
+    use std::ffi::OsStr;
     use std::path::Component;
-    let mut out = PathBuf::new();
+
+    let mut prefix: Option<&OsStr> = None;
+    let mut root_dir: Option<&OsStr> = None;
+    let mut leading_parents = 0usize;
+    let mut normals: Vec<&OsStr> = Vec::new();
+
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => prefix = Some(p.as_os_str()),
+            Component::RootDir => root_dir = Some(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
+                if !normals.is_empty() {
+                    normals.pop();
+                } else if root_dir.is_none() {
+                    leading_parents += 1;
                 }
             }
-            other => out.push(other.as_os_str()),
+            Component::Normal(seg) => normals.push(seg),
         }
+    }
+
+    let mut out = PathBuf::new();
+    if let Some(p) = prefix {
+        out.push(p);
+    }
+    if let Some(r) = root_dir {
+        out.push(r);
+    }
+    for _ in 0..leading_parents {
+        out.push("..");
+    }
+    for seg in normals {
+        out.push(seg);
     }
     if out.as_os_str().is_empty() {
         PathBuf::from(".")
+    } else if prefix.is_some()
+        && root_dir.is_none()
+        && leading_parents == 0
+        && out.as_os_str() == prefix.unwrap()
+    {
+        out.push(".");
+        out
     } else {
         out
     }

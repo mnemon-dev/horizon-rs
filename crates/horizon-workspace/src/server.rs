@@ -49,8 +49,8 @@ use crate::metrics::{
 use crate::middleware::{
     Gate, GateError, RequestInfo, ADMISSION_WAIT, REQUEST_ID_HEADER, SHED_RETRY_AFTER,
 };
-use crate::operations::OpFlight;
-use crate::private_files::check_state_file;
+use crate::operations::{make_store_embed_hook, OpFlight};
+use crate::private_files::{check_state_file, clean_lexical};
 use crate::registry::{Registry, UserEntry, UserHold, ERR_CLOSING_MSG};
 use crate::scheduler::tokio_util_cancel::CancelToken;
 use crate::scheduler::{
@@ -362,13 +362,14 @@ impl Server {
                 "invalid runtime mode {runtime_mode:?} (expected full or lite)"
             ));
         }
-        if let Some(ref log_dir) = config.log_dir {
+        if let Some(ref mut log_dir) = config.log_dir {
             check_state_file(
                 "the log directory",
                 log_dir,
                 &config.data_root,
                 "the data root holds the users' stores",
             )?;
+            *log_dir = clean_lexical(log_dir);
         }
         if config.consolidation_workers == 0 {
             config.consolidation_workers = DEFAULT_CONSOLIDATION_WORKERS;
@@ -482,11 +483,7 @@ impl Server {
         let metrics = Arc::new(Metrics::new());
         let metrics_obs = Arc::clone(&metrics);
         models.observe(Some(Arc::new(move |ev: AttemptEvent| {
-            let spend = if ev.usage.cny > 0.0 {
-                ev.usage.cny
-            } else {
-                ev.usage.usd
-            };
+            let spend = ev.usage.cny + ev.usage.usd;
             metrics_obs.record_model_attempt(
                 &ev.kind,
                 &ev.class,
@@ -675,6 +672,43 @@ impl Server {
         self.metrics.active.load(Ordering::Relaxed)
     }
 
+    pub fn record_added_roles(&self, by_role: &BTreeMap<String, usize>) {
+        self.metrics.added(by_role);
+    }
+
+    pub fn inc_adds(&self) {
+        self.metrics.adds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_no_evidence(&self) {
+        self.metrics.no_evidence.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_partly_degraded(&self, user_key: &str, stages: &[String]) {
+        let n = self.metrics.search_partly_degraded(stages);
+        self.log(
+            LogLevel::Warn,
+            format!(
+                "partially degraded search {n} (user {}): {}",
+                short_key(user_key),
+                stages.join(", ")
+            ),
+        );
+    }
+
+    pub fn note_degraded(&self, user_key: &str, err: &str) {
+        let n = self.metrics.search_degraded();
+        self.log(
+            LogLevel::Warn,
+            format!("degraded search {n} (user {}): {err}", short_key(user_key)),
+        );
+    }
+
+    pub fn mark_search_answered(&self, items: &[SearchItem]) {
+        self.metrics.search_answered();
+        self.metrics.delivered(items);
+    }
+
     pub fn cancel_requests(&self) {
         self.base_cancel.cancel();
     }
@@ -712,41 +746,29 @@ impl Server {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let store = Arc::new(open_tenant(dir, false).map_err(|e| e.to_string())?);
         let logger = Arc::clone(&self.logger);
         let short = short_key(&user_key_name).to_string();
-        store.set_logger(Some(Arc::new(move |msg| {
+        let log_fn: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |msg| {
             logger.log(
                 LogLevel::Warn,
                 format!("{msg} (user {short})"),
                 LogAttrs::default(),
             );
-        })));
-        let stop = match store.start_runtime() {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = store.close();
-                return Err(e.to_string());
+        });
+        open_user_store(dir, Some(log_fn), |store, open_dir| {
+            if !self.config.disable_recovery {
+                let _ = store.recover_operations(&self.active_tenant_op_ids(&user_key_name));
             }
-        };
-        if !self.config.disable_recovery {
-            let _ = store.recover_operations(&self.active_tenant_op_ids(&user_key_name));
-        }
-        let dir_str = dir.to_string_lossy().to_string();
-        match open_agent_with_models(
-            Arc::clone(&store),
-            &dir_str,
-            self.config.memory_config.clone(),
-            false,
-            self.agent_models(),
-        ) {
-            Ok(agent) => Ok((store, agent, stop)),
-            Err(e) => {
-                stop.stop();
-                let _ = store.close();
-                Err(e.to_string())
-            }
-        }
+            let dir_str = open_dir.to_string_lossy().to_string();
+            open_agent_with_models(
+                Arc::clone(store),
+                &dir_str,
+                self.config.memory_config.clone(),
+                false,
+                self.agent_models(),
+            )
+            .map_err(|e| e.to_string())
+        })
     }
 
     pub fn close_models(&self, ctx: &CallContext) -> Result<(), String> {
@@ -1120,12 +1142,15 @@ impl Server {
         user: &Arc<UserEntry>,
         req: ConsolidateRequest,
     ) -> Result<ConsolidateResult, WorkspaceError> {
+        let is_managed = req.managed.is_some();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             user.agent().consolidate_outcome(ctx, req)
         }));
         match outcome {
             Ok((res, err_opt)) => {
-                self.record_consolidated_metrics(&res);
+                if !is_managed {
+                    self.record_consolidated_metrics(&res);
+                }
                 if let Some(err) = err_opt {
                     Err(WorkspaceError::Retrieve(err))
                 } else {
@@ -2033,7 +2058,7 @@ impl Server {
                 Err(GateError::Canceled) => {
                     return write_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        format!("{operation} is temporarily unavailable; retry"),
+                        "request canceled",
                     );
                 }
                 Err(GateError::Timeout) => {
@@ -2047,7 +2072,7 @@ impl Server {
                     );
                     let mut resp = write_error(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        "server is busy; retry",
+                        "busy; retry",
                     );
                     resp.headers_mut().insert(
                         header::RETRY_AFTER,
@@ -2264,6 +2289,68 @@ impl Server {
                 }),
             );
         r
+    }
+
+    pub fn register_workspace_routes(self: &Arc<Self>, router: Router) -> Router {
+        router
+            .route(
+                "/v1/workspace/discover",
+                post({
+                    let s = Arc::clone(self);
+                    move |req: Request| {
+                        let s = Arc::clone(&s);
+                        async move {
+                            let s_in = Arc::clone(&s);
+                            s.run_guarded_scoped(ROUTE_OTHER, "views", None, req, move |r| {
+                                s_in.serve_workspace_discover(false, r)
+                            })
+                            .await
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/workspace/timeline",
+                post({
+                    let s = Arc::clone(self);
+                    move |req: Request| {
+                        let s = Arc::clone(&s);
+                        async move {
+                            let s_in = Arc::clone(&s);
+                            s.run_guarded_scoped(ROUTE_OTHER, "views", None, req, move |r| {
+                                s_in.serve_workspace_timeline(false, r)
+                            })
+                            .await
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/citations/resolve",
+                post({
+                    let s = Arc::clone(self);
+                    move |req: Request| {
+                        let s = Arc::clone(&s);
+                        async move {
+                            let s_in = Arc::clone(&s);
+                            s.run_guarded_scoped(ROUTE_OTHER, "views", None, req, move |r| {
+                                s_in.serve_citations_resolve(false, r)
+                            })
+                            .await
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/events",
+                get({
+                    let s = Arc::clone(self);
+                    move |req: Request| {
+                        let s = Arc::clone(&s);
+                        async move { s.serve_engine_events(req).await }
+                    }
+                }),
+            )
     }
 
     pub fn register_lite_routes(self: &Arc<Self>, router: Router) -> Router {
@@ -2618,6 +2705,69 @@ impl Server {
         });
         self.wrap_router(r)
     }
+}
+
+pub fn open_user_store<F>(
+    dir: &Path,
+    log_fn: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    open_agent: F,
+) -> Result<(Arc<Store>, Arc<Agent>, RuntimeHandle), String>
+where
+    F: FnOnce(&Arc<Store>, &Path) -> Result<Arc<Agent>, String>,
+{
+    struct OpenUserGuard {
+        opened: bool,
+        store: Option<Arc<Store>>,
+        agent: Option<Arc<Agent>>,
+        stop: Option<RuntimeHandle>,
+    }
+
+    impl Drop for OpenUserGuard {
+        fn drop(&mut self) {
+            if self.opened {
+                return;
+            }
+            if let Some(stop) = self.stop.take() {
+                stop.stop();
+            }
+            if let Some(agent) = self.agent.take() {
+                let _ = agent.close();
+            }
+            if let Some(store) = self.store.take() {
+                let _ = store.close();
+            }
+        }
+    }
+
+    let mut guard = OpenUserGuard {
+        opened: false,
+        store: None,
+        agent: None,
+        stop: None,
+    };
+
+    let store = Arc::new(open_tenant(dir, false).map_err(|e| e.to_string())?);
+    store.set_logger(log_fn);
+    store.set_embed_hook(Some(make_store_embed_hook()));
+    guard.store = Some(store);
+
+    let stop = guard
+        .store
+        .as_ref()
+        .expect("store initialized")
+        .start_runtime()
+        .map_err(|e| e.to_string())?;
+    guard.stop = Some(stop);
+
+    let agent = open_agent(guard.store.as_ref().expect("store initialized"), dir)?;
+    guard.agent = Some(agent);
+    guard.opened = true;
+
+    Ok((
+        guard.store.take().expect("store initialized"),
+        guard.agent.take().expect("agent initialized"),
+        guard.stop.take().expect("runtime initialized"),
+    ))
 }
 
 pub fn embed_chunks_in_store(

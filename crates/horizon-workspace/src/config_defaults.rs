@@ -28,9 +28,22 @@ fn abs_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 fn user_home_dir() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    if let Some(raw) = env::var_os("HOME") {
+        let trimmed = raw.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(raw) = env::var_os("USERPROFILE") {
+        let trimmed = raw.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    None
 }
 
 pub fn default_data_root() -> Result<PathBuf, String> {

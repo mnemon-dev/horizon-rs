@@ -290,22 +290,61 @@ pub fn parse_strict_query(raw_query: &str) -> Result<BTreeMap<String, String>, S
     if raw_query.is_empty() {
         return Ok(BTreeMap::new());
     }
-    if raw_query.contains(';') {
-        return Err("the query string is malformed: pairs are separated by '&', not ';'".to_string());
-    }
     let mut out = BTreeMap::new();
+    let mut first_err: Option<&'static str> = None;
     for part in raw_query.split('&') {
         if part.is_empty() {
             continue;
         }
+        if part.contains(';') {
+            if first_err.is_none() {
+                first_err = Some("the query string is malformed: pairs are separated by '&', not ';'");
+            }
+            continue;
+        }
         let (k_raw, v_raw) = part.split_once('=').unwrap_or((part, ""));
-        let k = percent_decode(k_raw)
-            .map_err(|_| "the query string is malformed: its percent-encoding is invalid".to_string())?;
-        let v = percent_decode(v_raw)
-            .map_err(|_| "the query string is malformed: its percent-encoding is invalid".to_string())?;
+        let Ok(k) = percent_decode(k_raw) else {
+            if first_err.is_none() {
+                first_err =
+                    Some("the query string is malformed: its percent-encoding is invalid");
+            }
+            continue;
+        };
+        let Ok(v) = percent_decode(v_raw) else {
+            if first_err.is_none() {
+                first_err =
+                    Some("the query string is malformed: its percent-encoding is invalid");
+            }
+            continue;
+        };
         out.entry(k).or_insert(v);
     }
+    if let Some(err) = first_err {
+        return Err(err.to_string());
+    }
     Ok(out)
+}
+
+/// Parses a URL query string matching Go's `r.URL.Query().Get(...)` (`net/url.ParseQuery`
+/// ignoring the returned error): `&`-separated settings containing unescaped `;` or invalid
+/// percent-escapes are skipped individually while all valid settings are preserved, keeping
+/// the first value seen for each key.
+pub fn parse_url_query(raw_query: &str) -> BTreeMap<String, String> {
+    if raw_query.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    for part in raw_query.split('&') {
+        if part.is_empty() || part.contains(';') {
+            continue;
+        }
+        let (k_raw, v_raw) = part.split_once('=').unwrap_or((part, ""));
+        let (Ok(k), Ok(v)) = (percent_decode(k_raw), percent_decode(v_raw)) else {
+            continue;
+        };
+        out.entry(k).or_insert(v);
+    }
+    out
 }
 
 pub fn percent_decode(s: &str) -> Result<String, ()> {

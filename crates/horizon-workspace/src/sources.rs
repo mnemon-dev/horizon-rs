@@ -9,17 +9,18 @@ use horizon_llm::CallContext;
 use horizon_safety::mask;
 use horizon_store::{
     encode_request_digest, valid_source_id, AppendStreamRequest, AttachRecordsRequest,
-    OperationStatus, PutSourceDocumentRequest, Reference, RegisterSourceRequest, Scope, Source,
-    SourceAttachment, SourceDocument, SourceList, StoreError, SyncSourceRequest, SyncSourceResult,
-    WriteReceipt, WriteReceiptSpec, EMPTY_REVISION, TARGET_SOURCE_ATTACH,
-    TARGET_SOURCE_CONSOLIDATE, TARGET_SOURCE_PUT, TARGET_SOURCE_SEARCH, TARGET_SOURCE_SYNC,
+    OperationStatus, PutSourceDocumentRequest, RegisterSourceRequest, Scope, SessionPosition,
+    Source, SourceAttachment, SourceDocument, SourceList, StoreError, SyncDocumentDelete,
+    SyncSourceRequest, SyncSourceResult, WriteReceipt, WriteReceiptSpec, EMPTY_REVISION,
+    TARGET_SOURCE_ATTACH, TARGET_SOURCE_CONSOLIDATE, TARGET_SOURCE_PUT, TARGET_SOURCE_SEARCH,
+    TARGET_SOURCE_SYNC,
 };
 use horizon_view::{
     verify_snapshot_deliverable, ViewSearchItem, ViewSearchSnapshot, ViewSpec,
     CURRENT_DELIVERY_POLICY_VERSION,
 };
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
 use crate::error::{
@@ -36,9 +37,10 @@ use crate::operations::{
     canonical_request_digest, check_op_runner_healthy, read_strict_body, with_step_kind_override,
     OpHooks, OpResultValue, OpRunner,
 };
+use crate::private_files::decode_strict;
 use crate::registry::{UserEntry, UserHold};
 use crate::server::{ConsolidationMode, Server, MAX_CONSOLIDATE_CALLS};
-use crate::stores::{is_user_key, parse_strict_query};
+use crate::stores::{is_user_key, parse_url_query};
 use crate::v1_records::{
     to_v1_manifest, to_v1_record_list, to_v1_source, to_v1_source_list, to_v1_source_record,
     to_v1_sync_result, SourceRequest, V1SourceRequest,
@@ -47,6 +49,150 @@ use crate::v1_records::{
 pub enum SourceActionOutput {
     Value(JsonValue),
     Raw(Vec<u8>),
+}
+
+#[derive(Serialize)]
+struct CanonicalSessionPos<'a> {
+    session: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    turn: &'a str,
+    ordinal: i32,
+}
+
+impl<'a> From<&'a SessionPosition> for CanonicalSessionPos<'a> {
+    fn from(p: &'a SessionPosition) -> Self {
+        Self {
+            session: &p.session,
+            turn: &p.turn,
+            ordinal: p.ordinal,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalPutSourceDocument<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<CanonicalSessionPos<'a>>,
+    #[serde(rename = "sourceId")]
+    source_id: &'a str,
+    id: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    role: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    title: &'a str,
+    content: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    locator: &'a str,
+    #[serde(rename = "eventAt", skip_serializing_if = "str::is_empty")]
+    event_at: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    supersedes: &'a [String],
+    #[serde(rename = "ifVersion", skip_serializing_if = "str::is_empty")]
+    if_version: &'a str,
+    #[serde(rename = "syntheticOrigin", skip_serializing_if = "str::is_empty")]
+    synthetic_origin: &'a str,
+}
+
+impl<'a> From<&'a PutSourceDocumentRequest> for CanonicalPutSourceDocument<'a> {
+    fn from(d: &'a PutSourceDocumentRequest) -> Self {
+        Self {
+            position: d.position.as_ref().map(CanonicalSessionPos::from),
+            source_id: &d.source_id,
+            id: &d.id,
+            role: &d.role,
+            title: &d.title,
+            content: &d.content,
+            locator: &d.locator,
+            event_at: &d.event_at,
+            supersedes: &d.supersedes,
+            if_version: &d.if_version,
+            synthetic_origin: &d.synthetic_origin,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalSyncDelete<'a> {
+    id: &'a str,
+    #[serde(rename = "ifVersion", skip_serializing_if = "str::is_empty")]
+    if_version: &'a str,
+}
+
+impl<'a> From<&'a SyncDocumentDelete> for CanonicalSyncDelete<'a> {
+    fn from(d: &'a SyncDocumentDelete) -> Self {
+        Self {
+            id: &d.id,
+            if_version: &d.if_version,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalSourcePutPayload<'a> {
+    content: &'a str,
+    #[serde(rename = "eventAt")]
+    event_at: &'a str,
+    id: &'a str,
+    #[serde(rename = "ifVersion")]
+    if_version: &'a str,
+    locator: &'a str,
+    role: &'a str,
+    route: &'static str,
+    #[serde(rename = "sourceId")]
+    source_id: &'a str,
+    supersedes: Option<&'a [String]>,
+    title: &'a str,
+}
+
+#[derive(Serialize)]
+struct CanonicalSourceSyncPayload<'a> {
+    deletes: Option<Vec<CanonicalSyncDelete<'a>>>,
+    route: &'static str,
+    #[serde(rename = "sourceId")]
+    source_id: &'a str,
+    upserts: Option<Vec<CanonicalPutSourceDocument<'a>>>,
+}
+
+#[derive(Serialize)]
+struct CanonicalSourceAttachPayload<'a> {
+    #[serde(rename = "attachmentId")]
+    attachment_id: &'a str,
+    mandatory: bool,
+    #[serde(rename = "originSourceId")]
+    origin_source_id: &'a str,
+    #[serde(rename = "recordIds")]
+    record_ids: Option<&'a [String]>,
+    #[serde(rename = "revokeAttachmentId")]
+    revoke_attachment_id: &'a str,
+    route: &'static str,
+    #[serde(rename = "supersedesId")]
+    supersedes_id: &'a str,
+    #[serde(rename = "targetSourceId")]
+    target_source_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct CanonicalSourceConsolidatePayload<'a> {
+    #[serde(
+        rename = "allowNewEmbedding",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    allow_new_embedding: bool,
+    route: &'static str,
+    #[serde(rename = "sourceId")]
+    source_id: &'a str,
+    #[serde(rename = "throughRevision")]
+    through_revision: &'a str,
+}
+
+#[derive(Serialize)]
+struct CanonicalSourceSearchPayload<'a> {
+    question: &'a str,
+    route: &'static str,
+    #[serde(rename = "sourceIds")]
+    source_ids: Vec<String>,
+    #[serde(rename = "topK")]
+    top_k: usize,
 }
 
 impl Server {
@@ -61,7 +207,7 @@ impl Server {
         let extensions: axum::http::Extensions;
 
         if req.method() == Method::GET && action == "list" {
-            let query_map = parse_strict_query(req.uri().query().unwrap_or("")).unwrap_or_default();
+            let query_map = parse_url_query(req.uri().query().unwrap_or(""));
             extensions = req.extensions().clone();
             sreq = SourceRequest {
                 user_id: query_map.get("userId").cloned().unwrap_or_default(),
@@ -79,12 +225,28 @@ impl Server {
             extensions = parts.extensions;
             sreq = v1_req.to_internal_request();
         } else {
-            let Ok((parts, parsed)) = read_strict_body::<SourceRequest>(req, 16 << 20).await else {
+            let (parts, body) = req.into_parts();
+            let Ok(raw) = axum::body::to_bytes(body, 16 << 20).await else {
                 return source_error(
                     action,
                     &WorkspaceError::Store(StoreError::source_invalid()),
                 );
             };
+            let Ok(mut parsed) = decode_strict::<SourceRequest>(&raw) else {
+                return source_error(
+                    action,
+                    &WorkspaceError::Store(StoreError::source_invalid()),
+                );
+            };
+            if let Ok(JsonValue::Object(ref obj)) = serde_json::from_slice::<JsonValue>(&raw) {
+                parsed.upserts_present = obj.get("upserts").is_some_and(|v| !v.is_null());
+                parsed.deletes_present = obj.get("deletes").is_some_and(|v| !v.is_null());
+                parsed.record_ids_present = obj.get("recordIds").is_some_and(|v| !v.is_null());
+                parsed.doc_supersedes_present = obj
+                    .get("document")
+                    .and_then(|d| d.get("supersedes"))
+                    .is_some_and(|v| !v.is_null());
+            }
             extensions = parts.extensions;
             sreq = parsed;
         }
@@ -256,18 +418,23 @@ impl Server {
                     return Err(WorkspaceError::Store(StoreError::source_invalid()));
                 }
                 if !op_id.is_empty() {
-                    let canonical_payload = json!({
-                        "route": "source_put",
-                        "sourceId": doc_req.source_id,
-                        "id": doc_req.id,
-                        "role": doc_req.role,
-                        "title": doc_req.title,
-                        "content": doc_req.content,
-                        "locator": doc_req.locator,
-                        "eventAt": doc_req.event_at,
-                        "supersedes": doc_req.supersedes,
-                        "ifVersion": doc_req.if_version,
-                    });
+                    let supersedes_opt = if req.doc_supersedes_present || !doc_req.supersedes.is_empty() {
+                        Some(doc_req.supersedes.as_slice())
+                    } else {
+                        None
+                    };
+                    let canonical_payload = CanonicalSourcePutPayload {
+                        content: &doc_req.content,
+                        event_at: &doc_req.event_at,
+                        id: &doc_req.id,
+                        if_version: &doc_req.if_version,
+                        locator: &doc_req.locator,
+                        role: &doc_req.role,
+                        route: "source_put",
+                        source_id: &doc_req.source_id,
+                        supersedes: supersedes_opt,
+                        title: &doc_req.title,
+                    };
                     let encoded_digest = encode_request_digest(
                         &client_digest,
                         &canonical_request_digest(&canonical_payload),
@@ -327,12 +494,34 @@ impl Server {
                     build_response: None,
                 };
                 if !op_id.is_empty() {
-                    let canonical_payload = json!({
-                        "route": "source_sync",
-                        "sourceId": sync_req.source_id,
-                        "upserts": sync_req.upserts,
-                        "deletes": sync_req.deletes,
-                    });
+                    let upserts_opt = if req.upserts_present || !sync_req.upserts.is_empty() {
+                        Some(
+                            sync_req
+                                .upserts
+                                .iter()
+                                .map(CanonicalPutSourceDocument::from)
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                    let deletes_opt = if req.deletes_present || !sync_req.deletes.is_empty() {
+                        Some(
+                            sync_req
+                                .deletes
+                                .iter()
+                                .map(CanonicalSyncDelete::from)
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                    let canonical_payload = CanonicalSourceSyncPayload {
+                        deletes: deletes_opt,
+                        route: "source_sync",
+                        source_id: &sync_req.source_id,
+                        upserts: upserts_opt,
+                    };
                     let encoded_digest = encode_request_digest(
                         &client_digest,
                         &canonical_request_digest(&canonical_payload),
@@ -488,16 +677,21 @@ impl Server {
                     build_response: None,
                 };
                 if !op_id.is_empty() {
-                    let canonical_payload = json!({
-                        "route": "source_attach_records",
-                        "targetSourceId": target_id,
-                        "originSourceId": req.origin_source_id.trim(),
-                        "recordIds": req.record_ids,
-                        "attachmentId": req.attachment_id.trim(),
-                        "mandatory": mandatory,
-                        "supersedesId": req.supersedes_id.trim(),
-                        "revokeAttachmentId": req.revoke_attachment_id.trim(),
-                    });
+                    let rec_ids_opt = if req.record_ids_present || !req.record_ids.is_empty() {
+                        Some(req.record_ids.as_slice())
+                    } else {
+                        None
+                    };
+                    let canonical_payload = CanonicalSourceAttachPayload {
+                        attachment_id: req.attachment_id.trim(),
+                        mandatory,
+                        origin_source_id: req.origin_source_id.trim(),
+                        record_ids: rec_ids_opt,
+                        revoke_attachment_id: req.revoke_attachment_id.trim(),
+                        route: "source_attach_records",
+                        supersedes_id: req.supersedes_id.trim(),
+                        target_source_id: &target_id,
+                    };
                     let encoded_digest = encode_request_digest(
                         &client_digest,
                         &canonical_request_digest(&canonical_payload),
@@ -565,26 +759,12 @@ impl Server {
             return Ok(serde_json::to_vec(&out).unwrap_or_default());
         }
 
-        let mut canonical_map = serde_json::Map::new();
-        canonical_map.insert(
-            "route".to_string(),
-            JsonValue::String("source_consolidate".to_string()),
-        );
-        canonical_map.insert(
-            "sourceId".to_string(),
-            JsonValue::String(req.source_id.clone()),
-        );
-        canonical_map.insert(
-            "throughRevision".to_string(),
-            JsonValue::String(req.through_revision.clone()),
-        );
-        if req.allow_new_embedding {
-            canonical_map.insert(
-                "allowNewEmbedding".to_string(),
-                JsonValue::Bool(req.allow_new_embedding),
-            );
-        }
-        let canonical_payload = JsonValue::Object(canonical_map);
+        let canonical_payload = CanonicalSourceConsolidatePayload {
+            allow_new_embedding: req.allow_new_embedding,
+            route: "source_consolidate",
+            source_id: &req.source_id,
+            through_revision: &req.through_revision,
+        };
 
         let sid = req.source_id.clone();
         let through_rev = req.through_revision.clone();
@@ -755,12 +935,12 @@ impl Server {
 
         let mut sorted_srcs = req.source_ids.clone();
         sorted_srcs.sort();
-        let canonical_payload = json!({
-            "route": "source_search",
-            "sourceIds": sorted_srcs,
-            "question": req.question.trim(),
-            "topK": req.top_k,
-        });
+        let canonical_payload = CanonicalSourceSearchPayload {
+            question: req.question.trim(),
+            route: "source_search",
+            source_ids: sorted_srcs.clone(),
+            top_k: req.top_k,
+        };
         let target_id = sorted_srcs.join(",");
 
         let built_slot: Arc<Mutex<Option<(ViewSpec, ViewSearchSnapshot)>>> =
@@ -916,10 +1096,6 @@ impl Server {
             items: Vec<ViewSearchItem>,
             #[serde(rename = "view", default)]
             view: RetrieveView,
-            #[serde(rename = "sources", default)]
-            sources: BTreeMap<String, Vec<Reference>>,
-            #[serde(rename = "noEvidence", default)]
-            no_evidence: bool,
             #[serde(rename = "builtMask", default)]
             built_mask: Option<bool>,
         }
@@ -933,30 +1109,11 @@ impl Server {
         let mut source_ids = Vec::new();
         for raw_id in st.target_id.split(',') {
             let sid = raw_id.trim();
-            if !sid.is_empty() && sid != crate::lite::DEFAULT_LITE_SOURCE_ID {
-                source_ids.push(sid.to_string());
-            } else if sid == crate::lite::DEFAULT_LITE_SOURCE_ID
-                && st.target_kind != horizon_store::TARGET_LITE_SEARCH
-            {
+            if !sid.is_empty() {
                 source_ids.push(sid.to_string());
             }
         }
-        if !source_ids.is_empty() {
-            if let Err(e) = user.agent().check_sources_exist(&source_ids) {
-                if e.is_source_not_found() || e.is_source_invalid() {
-                    return Err(WorkspaceError::OpSecurityFence {
-                        op_id: st.op_id.clone(),
-                        result_version: st.result_version.clone(),
-                        reason: "unauthorized".to_string(),
-                        message: "Subscribed Source no longer exists or is unauthorized"
-                            .to_string(),
-                    });
-                }
-                return Err(WorkspaceError::Store(e));
-            }
-        }
-
-        let mut sources = legacy.sources;
+        let mut sources = BTreeMap::new();
         for rec in &legacy.view.records {
             sources.insert(rec.reference.id.clone(), vec![rec.reference.clone()]);
         }
@@ -971,11 +1128,6 @@ impl Server {
             }
         }
         let built_mask = legacy.built_mask.unwrap_or(false);
-        let raw_rev = if !legacy.view.revision.is_empty() {
-            legacy.view.revision.clone()
-        } else {
-            st.result_version.clone()
-        };
         let spec = ViewSpec {
             id: format!("src-search:{}", st.target_id),
             source: "search".to_string(),
@@ -990,19 +1142,11 @@ impl Server {
             built_mask,
             items: legacy.items,
             sources,
-            raw_revision: raw_rev,
+            raw_revision: legacy.view.revision,
             index_revision: legacy.view.index_revision,
-            no_evidence: legacy.view.no_evidence || legacy.no_evidence,
+            no_evidence: legacy.view.no_evidence,
             ..Default::default()
         };
-        if mask_on && !built_mask {
-            return Err(WorkspaceError::OpSecurityFence {
-                op_id: st.op_id.clone(),
-                result_version: st.result_version.clone(),
-                reason: "safety_mask_upgraded".to_string(),
-                message: "Safety masking is enabled on a result built without masking".to_string(),
-            });
-        }
         let sig_fn = self.build_signature_fn();
         if let Err(f_err) = verify_snapshot_deliverable(
             &user.store(),

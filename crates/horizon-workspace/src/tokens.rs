@@ -119,20 +119,25 @@ pub fn base64_raw_url_encode(input: &[u8]) -> String {
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut out).is_ok() {
+                return out;
+            }
+        }
+    }
+    // Cross-platform OS CSPRNG fallback: each Uuid::new_v4() draws 122 bits from OS CSPRNG
+    // (getrandom); mixing 3 independent v4 UUIDs provides 366 bits (> 256 bits) of OS CSPRNG
+    // entropy per 32-byte SHA-256 block.
     let mut offset = 0;
     while offset < N {
-        let b = uuid::Uuid::new_v4().into_bytes();
-        // Mix via SHA-256 with high-res timestamp + counter so all 16..32 bytes are full entropy
         let mut h = Sha256::new();
-        h.update(b);
+        h.update(uuid::Uuid::new_v4().into_bytes());
+        h.update(uuid::Uuid::new_v4().into_bytes());
+        h.update(uuid::Uuid::new_v4().into_bytes());
         h.update((offset as u64).to_le_bytes());
-        h.update(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .to_le_bytes(),
-        );
         let digest = h.finalize();
         let take = (N - offset).min(32);
         out[offset..offset + take].copy_from_slice(&digest[..take]);

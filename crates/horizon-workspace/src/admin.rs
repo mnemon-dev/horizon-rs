@@ -32,8 +32,8 @@ use crate::private_files::decode_strict;
 use crate::scheduler::{short_key, SchedulerStatus};
 use crate::server::{ConsolidationMode, Server};
 use crate::stores::{
-    format_rfc3339_sec, parse_strict_query, stores_after, stores_query, ScanError, StoreEntry,
-    StoreScan, StoresPage, DEFAULT_STORES_PAGE,
+    format_rfc3339_sec, parse_strict_query, parse_url_query, stores_after, stores_query, ScanError,
+    StoreEntry, StoreScan, StoresPage, DEFAULT_STORES_PAGE,
 };
 use crate::tokens::{constant_time_eq_32, has_restricted_user_token, sha256_bytes};
 
@@ -555,7 +555,7 @@ impl Server {
     }
 
     pub fn serve_logs(&self, req: Request) -> Response {
-        let query_map = parse_strict_query(req.uri().query().unwrap_or("")).unwrap_or_default();
+        let query_map = parse_url_query(req.uri().query().unwrap_or(""));
         let q = match parse_line_query(&query_map) {
             Ok(q) => q,
             Err(problem) => return write_error(StatusCode::BAD_REQUEST, problem),
@@ -580,7 +580,7 @@ impl Server {
     }
 
     pub fn serve_admin_events(&self, req: Request) -> Response {
-        let query_map = parse_strict_query(req.uri().query().unwrap_or("")).unwrap_or_default();
+        let query_map = parse_url_query(req.uri().query().unwrap_or(""));
         let mut q = LineQuery {
             level: LogLevel::Warn,
             terms: Vec::new(),
@@ -618,7 +618,7 @@ impl Server {
         let Some(ref lf) = self.log_files else {
             return write_error(StatusCode::NOT_FOUND, "this server keeps no log files");
         };
-        let query_map = parse_strict_query(req.uri().query().unwrap_or("")).unwrap_or_default();
+        let query_map = parse_url_query(req.uri().query().unwrap_or(""));
         let (from, to) = match export_range(&query_map) {
             Ok(bounds) => bounds,
             Err(problem) => return write_error(StatusCode::BAD_REQUEST, problem),
@@ -703,7 +703,7 @@ impl Server {
             token_id: String,
         }
 
-        let query_map = parse_strict_query(req.uri().query().unwrap_or("")).unwrap_or_default();
+        let query_map = parse_url_query(req.uri().query().unwrap_or(""));
         let mut token_id = query_map
             .get("tokenId")
             .map(|s| s.trim().to_string())

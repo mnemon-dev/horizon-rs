@@ -5,6 +5,8 @@ use std::time::Duration;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
+use axum::routing::any;
+use axum::Router;
 use horizon_llm::CallContext;
 use horizon_safety::mask;
 use horizon_store::{
@@ -22,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
 
+use crate::admin::reject_restricted_user_token;
 use crate::error::{
     op_security_fence_from_err, source_error, write_json, write_lite_add_error, write_raw_json,
     WorkspaceError,
@@ -189,7 +192,7 @@ pub struct LiteSearchRequest {
     #[serde(rename = "recent", default)]
     recent: Vec<LiteSearchMessageWire>,
     #[serde(rename = "sourceIds", default)]
-    pub source_ids: Vec<String>,
+    pub source_ids: Option<Vec<String>>,
     #[serde(rename = "topK", default)]
     pub top_k: isize,
     #[serde(rename = "maxCharacters", default)]
@@ -198,6 +201,84 @@ pub struct LiteSearchRequest {
     pub op_id: String,
     #[serde(rename = "requestDigest", default, deserialize_with = "null_as_empty")]
     pub request_digest: String,
+}
+
+#[derive(Serialize)]
+struct CanonicalLiteSessionPos<'a> {
+    session: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    turn: &'a str,
+    ordinal: i32,
+}
+
+#[derive(Serialize)]
+struct CanonicalLiteAddRecord<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<CanonicalLiteSessionPos<'a>>,
+    id: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    role: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    title: &'a str,
+    content: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    locator: &'a str,
+    #[serde(rename = "eventAt", skip_serializing_if = "str::is_empty")]
+    event_at: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    supersedes: &'a [String],
+    #[serde(rename = "ifVersion", skip_serializing_if = "str::is_empty")]
+    if_version: &'a str,
+}
+
+impl<'a> From<&'a LiteAddDocSpec> for CanonicalLiteAddRecord<'a> {
+    fn from(d: &'a LiteAddDocSpec) -> Self {
+        Self {
+            position: d.position.as_ref().map(|p| CanonicalLiteSessionPos {
+                session: &p.session,
+                turn: &p.turn,
+                ordinal: p.ordinal,
+            }),
+            id: &d.id,
+            role: &d.role,
+            title: &d.title,
+            content: &d.content,
+            locator: &d.locator,
+            event_at: &d.event_at,
+            supersedes: &d.supersedes,
+            if_version: &d.if_version,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalLiteAddPayload<'a> {
+    if_version: &'a str,
+    prepare: &'a str,
+    records: Vec<CanonicalLiteAddRecord<'a>>,
+    route: &'static str,
+    source_id: &'a str,
+    write_mode: &'a str,
+}
+
+#[derive(Serialize)]
+struct CanonicalLiteMessage {
+    role: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct CanonicalLiteSearchPayload {
+    max_characters: usize,
+    policy: String,
+    preset: String,
+    query: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent: Vec<CanonicalLiteMessage>,
+    route: &'static str,
+    signature: String,
+    source_ids: Option<Vec<String>>,
+    top_k: usize,
 }
 
 pub fn first_non_empty<'a>(vals: &[&'a str]) -> &'a str {
@@ -532,14 +613,14 @@ impl Server {
         docs: Vec<LiteAddDocSpec>,
         normalized_docs: Vec<PutSourceDocumentRequest>,
     ) -> Response {
-        let canonical_payload = json!({
-            "route": "lite_add",
-            "source_id": source_id,
-            "write_mode": req.write_mode,
-            "if_version": if_version,
-            "prepare": req.prepare,
-            "records": docs,
-        });
+        let canonical_payload = CanonicalLiteAddPayload {
+            if_version: &if_version,
+            prepare: &req.prepare,
+            records: docs.iter().map(CanonicalLiteAddRecord::from).collect(),
+            route: "lite_add",
+            source_id: &source_id,
+            write_mode: &req.write_mode,
+        };
         let encoded_digest = encode_request_digest(
             &client_digest,
             &canonical_request_digest(&canonical_payload),
@@ -1188,7 +1269,8 @@ impl Server {
                 text: text.to_string(),
             });
         }
-        let source_ids = parsed.source_ids;
+        let source_ids_present = parsed.source_ids.is_some();
+        let source_ids = parsed.source_ids.unwrap_or_default();
         if source_ids.len() > 32 {
             return write_lite_add_error(
                 StatusCode::BAD_REQUEST,
@@ -1238,6 +1320,7 @@ impl Server {
                 query,
                 recent,
                 source_ids,
+                source_ids_present,
                 top_k,
                 max_chars,
                 op_id,
@@ -1257,6 +1340,7 @@ impl Server {
         query: String,
         recent: Vec<Message>,
         source_ids: Vec<String>,
+        source_ids_present: bool,
         top_k: usize,
         max_chars: usize,
         op_id: String,
@@ -1339,31 +1423,27 @@ impl Server {
             ..Default::default()
         };
 
-        let mut canonical_map = serde_json::Map::new();
-        canonical_map.insert(
-            "route".to_string(),
-            JsonValue::String("lite_search".to_string()),
-        );
-        canonical_map.insert("query".to_string(), JsonValue::String(query));
-        canonical_map.insert("source_ids".to_string(), json!(sorted_srcs));
-        canonical_map.insert("top_k".to_string(), json!(eff_top_k));
-        canonical_map.insert("max_characters".to_string(), json!(eff_max_chars));
-        canonical_map.insert(
-            "preset".to_string(),
-            JsonValue::String(built_spec.preset.clone()),
-        );
-        canonical_map.insert(
-            "policy".to_string(),
-            JsonValue::String(self.view_search_policy()),
-        );
-        canonical_map.insert(
-            "signature".to_string(),
-            JsonValue::String(self.current_build_signature(&built_spec)),
-        );
-        if !recent.is_empty() {
-            canonical_map.insert("recent".to_string(), json!(recent));
-        }
-        let canonical_payload = JsonValue::Object(canonical_map);
+        let canonical_payload = CanonicalLiteSearchPayload {
+            max_characters: eff_max_chars,
+            policy: self.view_search_policy(),
+            preset: built_spec.preset.clone(),
+            query: query.clone(),
+            recent: recent
+                .iter()
+                .map(|m| CanonicalLiteMessage {
+                    role: m.role.clone(),
+                    text: m.text.clone(),
+                })
+                .collect(),
+            route: "lite_search",
+            signature: self.current_build_signature(&built_spec),
+            source_ids: if source_ids_present || !sorted_srcs.is_empty() {
+                Some(sorted_srcs.clone())
+            } else {
+                None
+            },
+            top_k: eff_top_k,
+        };
 
         let target_id = if sorted_srcs.is_empty() {
             DEFAULT_LITE_SOURCE_ID.to_string()
@@ -1504,5 +1584,45 @@ impl Server {
             Ok((raw_json, _)) => write_raw_json(StatusCode::OK, raw_json),
             Err(e) => source_error("search", &e),
         }
+    }
+
+    pub fn mount_lite_disabled_routes(self: &Arc<Self>, mut router: Router) -> Router {
+        const PATTERNS: &[&str] = &[
+            "/v1/sources",
+            "/v1/sources/",
+            "/v1/sources/*rest",
+            "/v1/views",
+            "/v1/views/",
+            "/v1/views/*rest",
+            "/v1/workspace/",
+            "/v1/workspace/*rest",
+            "/v1/citations/",
+            "/v1/citations/*rest",
+        ];
+        for &pat in PATTERNS {
+            let s = Arc::clone(self);
+            router = router.route(
+                pat,
+                any(move |req: Request| {
+                    let s = Arc::clone(&s);
+                    async move {
+                        s.run_instrumented(ROUTE_OTHER, || async move {
+                            if let Some(resp) = reject_restricted_user_token(req.headers()) {
+                                return resp;
+                            }
+                            write_json(
+                                StatusCode::NOT_FOUND,
+                                &json!({
+                                    "code": "lite_mode_disabled",
+                                    "error": "endpoint is disabled in lite mode",
+                                }),
+                            )
+                        })
+                        .await
+                    }
+                }),
+            );
+        }
+        router
     }
 }

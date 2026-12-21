@@ -238,12 +238,16 @@ pub fn parse_multi_query_params(raw_query: &str) -> HashMap<String, Vec<String>>
     }
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     for pair in raw_query.split('&') {
-        if pair.is_empty() {
+        if pair.is_empty() || pair.contains(';') {
             continue;
         }
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-        let k = crate::stores::percent_decode(k_raw).unwrap_or_else(|_| k_raw.to_string());
-        let v = crate::stores::percent_decode(v_raw).unwrap_or_else(|_| v_raw.to_string());
+        let (Ok(k), Ok(v)) = (
+            crate::stores::percent_decode(k_raw),
+            crate::stores::percent_decode(v_raw),
+        ) else {
+            continue;
+        };
         out.entry(k).or_default().push(v);
     }
     out

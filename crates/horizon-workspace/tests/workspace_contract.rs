@@ -465,6 +465,59 @@ async fn test_maintain_requires_consolidation_off_and_compose_question_cas() {
     .await;
     assert_eq!(st_del, StatusCode::OK);
 
+    // Unscoped POST /v1/search (where "lite-default" source does not exist) must trigger
+    // HTTP 409 security_fence_blocked ("unauthorized") on GET /v1/operations/{opId}?includeResult=true!
+    let (st_unscoped_search, unscoped_search) = send_json(
+        &router_off,
+        Method::POST,
+        "/v1/search",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u1",
+            "opId": "op-unscoped-search-1",
+            "query": "观察窗口"
+        })),
+    )
+    .await;
+    assert_eq!(st_unscoped_search, StatusCode::OK, "search: {unscoped_search}");
+    let (st_fence, fence_body) = send_json(
+        &router_off,
+        Method::GET,
+        "/v1/operations/op-unscoped-search-1?userId=u1&includeResult=true",
+        Some(owner_key),
+        None,
+    )
+    .await;
+    assert_eq!(st_fence, StatusCode::CONFLICT, "expected 409 fence: {fence_body}");
+    assert_eq!(fence_body["code"], "security_fence_blocked");
+    assert_eq!(fence_body["reason"], "unauthorized");
+
+    // Populate all 9 dynamic Prometheus metric families and verify /metrics renders every one
+    {
+        let mut roles = std::collections::BTreeMap::new();
+        roles.insert("user".to_string(), 3usize);
+        srv_off.record_added_roles(&roles);
+        srv_off.note_partly_degraded("u1", &["plan".to_string()]);
+        let mut hidden = std::collections::HashMap::new();
+        hidden.insert("secret".to_string(), 2usize);
+        srv_off.metrics.masked(&hidden);
+        srv_off.metrics.record_model_attempt(
+            "openai",
+            "interactive",
+            "ok",
+            Duration::from_millis(42),
+            true,
+            120,
+            20,
+            35,
+            0.0015,
+        );
+        srv_off
+            .metrics
+            .reading
+            .add("user\0read", 64);
+    }
+
     // Admin metrics endpoint exposes Prometheus metrics
     let (st_metrics, metrics_val) = send_json(
         &admin_off,
@@ -476,10 +529,27 @@ async fn test_maintain_requires_consolidation_off_and_compose_question_cas() {
     .await;
     assert_eq!(st_metrics, StatusCode::OK);
     let metrics_text = metrics_val.as_str().unwrap_or_default();
-    assert!(
-        metrics_text.contains("mnemon_aml_requests_total"),
-        "expected mnemon_aml_requests_total in /metrics: {metrics_text}"
-    );
+    for expected_family in [
+        "mnemon_aml_requests_total{code=\"200\",route=",
+        "mnemon_aml_request_duration_seconds_bucket{route=\"add\",le=\"+Inf\"}",
+        "mnemon_aml_search_partial_total{stage=\"plan\"} 1",
+        "mnemon_aml_search_masked_total{kind=\"secret\"} 2",
+        "mnemon_aml_model_attempts_total{class=\"interactive\",kind=\"openai\",outcome=\"ok\"} 1",
+        "mnemon_aml_model_attempt_seconds_bucket{class=\"interactive\",kind=\"openai\",le=\"+Inf\"} 1",
+        "mnemon_aml_model_attempt_seconds_count{class=\"interactive\",kind=\"openai\"} 1",
+        "mnemon_aml_model_retries_total{kind=\"openai\"} 1",
+        "mnemon_aml_model_spend_total{class=\"interactive\",kind=\"openai\"}",
+        "mnemon_aml_model_tokens_total{class=\"interactive\",kind=\"openai\",type=\"input\"} 120",
+        "mnemon_aml_model_tokens_total{class=\"interactive\",kind=\"openai\",type=\"cached\"} 20",
+        "mnemon_aml_model_tokens_total{class=\"interactive\",kind=\"openai\",type=\"output\"} 35",
+        "mnemon_aml_add_messages_total{role=\"user\"} 3",
+        "mnemon_aml_consolidation_read_units_total{outcome=\"read\",role=\"user\"} 64",
+    ] {
+        assert!(
+            metrics_text.contains(expected_family),
+            "expected {expected_family} in /metrics:\n{metrics_text}"
+        );
+    }
 
     srv_off.close().await.expect("close off");
 }

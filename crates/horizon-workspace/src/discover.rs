@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::extract::Request;
 use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use horizon_llm::CallContext;
 use horizon_safety::mask;
 use horizon_store::{
@@ -1276,19 +1276,16 @@ impl Server {
                     Err(WorkspaceError::Other(msg))
                         if msg == "timeline snapshot changed concurrently" =>
                     {
-                        return (
+                        let mut resp = write_json(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            [
-                                (header::CONTENT_TYPE, "application/json"),
-                                (header::RETRY_AFTER, "1"),
-                            ],
-                            serde_json::to_vec(&json!({
+                            &json!({
                                 "code": "snapshot_busy",
                                 "error": "Timeline snapshot changed concurrently; please retry",
-                            }))
-                            .unwrap_or_default(),
-                        )
-                            .into_response();
+                            }),
+                        );
+                        resp.headers_mut()
+                            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                        return resp;
                     }
                     Err(e) => return view_error(&e),
                 };

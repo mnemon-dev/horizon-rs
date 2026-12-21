@@ -50,6 +50,106 @@ pub enum WorkspaceError {
     Other(String),
 }
 
+fn clone_store_error(e: &StoreError) -> StoreError {
+    match e {
+        StoreError::Conflict => StoreError::Conflict,
+        StoreError::Changed => StoreError::Changed,
+        StoreError::DocumentExists => StoreError::DocumentExists,
+        StoreError::LegacySplitStore(s) => StoreError::LegacySplitStore(s.clone()),
+        StoreError::SourceInvalid(s) => StoreError::SourceInvalid(s.clone()),
+        StoreError::SourceNotFound => StoreError::SourceNotFound,
+        StoreError::SourceConflict => StoreError::SourceConflict,
+        StoreError::StreamOffsetMismatch(s) => StoreError::StreamOffsetMismatch(s.clone()),
+        StoreError::StreamPrefixMismatch(s) => StoreError::StreamPrefixMismatch(s.clone()),
+        StoreError::OpNotFound => StoreError::OpNotFound,
+        StoreError::OpDigestMismatch => StoreError::OpDigestMismatch,
+        StoreError::OpUnknown => StoreError::OpUnknown,
+        StoreError::TargetOperationInProgress => StoreError::TargetOperationInProgress,
+        StoreError::BackfillConcurrentConflict => StoreError::BackfillConcurrentConflict,
+        StoreError::ViewVersionNotFound => StoreError::ViewVersionNotFound,
+        StoreError::ViewVersionConflict(s) => StoreError::ViewVersionConflict(s.clone()),
+        StoreError::ViewVersionMigrationConflict(s) => {
+            StoreError::ViewVersionMigrationConflict(s.clone())
+        }
+        StoreError::UnknownRevision => StoreError::UnknownRevision,
+        StoreError::ReadOnly(s) => StoreError::ReadOnly(s.clone()),
+        StoreError::Io(io_err) => {
+            StoreError::Io(std::io::Error::new(io_err.kind(), io_err.to_string()))
+        }
+        StoreError::Sqlite(sq_err) => StoreError::Other(sq_err.to_string()),
+        StoreError::Json(je) => StoreError::Other(je.to_string()),
+        StoreError::Other(s) => StoreError::Other(s.clone()),
+    }
+}
+
+fn clone_view_error(e: &ViewError) -> ViewError {
+    match e {
+        ViewError::Invalid => ViewError::Invalid,
+        ViewError::NotFound => ViewError::NotFound,
+        ViewError::Conflict => ViewError::Conflict,
+        ViewError::Stale { reason, message } => ViewError::Stale {
+            reason: reason.clone(),
+            message: message.clone(),
+        },
+        ViewError::Unbuilt => ViewError::Unbuilt,
+        ViewError::InvalidCursor => ViewError::InvalidCursor,
+        ViewError::ReadOnly => ViewError::ReadOnly,
+        ViewError::Store(se) => ViewError::Store(clone_store_error(se)),
+        ViewError::Sqlite(sq) => ViewError::Other(sq.to_string()),
+        ViewError::Json(je) => ViewError::Other(je.to_string()),
+        ViewError::Other(s) => ViewError::Other(s.clone()),
+    }
+}
+
+impl Clone for WorkspaceError {
+    fn clone(&self) -> Self {
+        match self {
+            Self::OpUnknown { op_id, status } => Self::OpUnknown {
+                op_id: op_id.clone(),
+                status: status.clone(),
+            },
+            Self::OpFailedReplay { op_id, status } => Self::OpFailedReplay {
+                op_id: op_id.clone(),
+                status: status.clone(),
+            },
+            Self::OpSucceededMissingResult { op_id, status } => Self::OpSucceededMissingResult {
+                op_id: op_id.clone(),
+                status: status.clone(),
+            },
+            Self::OpAmbiguous {
+                op_id,
+                operation,
+                write_receipt,
+            } => Self::OpAmbiguous {
+                op_id: op_id.clone(),
+                operation: operation.clone(),
+                write_receipt: write_receipt.clone(),
+            },
+            Self::OpSecurityFence {
+                op_id,
+                result_version,
+                reason,
+                message,
+            } => Self::OpSecurityFence {
+                op_id: op_id.clone(),
+                result_version: result_version.clone(),
+                reason: reason.clone(),
+                message: message.clone(),
+            },
+            Self::Store(e) => Self::Store(clone_store_error(e)),
+            Self::View(e) => Self::View(clone_view_error(e)),
+            Self::Llm(e) => Self::Llm(e.clone()),
+            Self::Retrieve(e) => Self::Retrieve(e.clone()),
+            Self::Consolidate(e) => Self::Consolidate(e.clone()),
+            Self::Closing => Self::Closing,
+            Self::Canceled => Self::Canceled,
+            Self::DeadlineExceeded => Self::DeadlineExceeded,
+            Self::Invalid(s) => Self::Invalid(s.clone()),
+            Self::Other(s) => Self::Other(s.clone()),
+        }
+    }
+}
+
 impl std::fmt::Display for WorkspaceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

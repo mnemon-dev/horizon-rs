@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
 use horizon_llm::CallContext;
@@ -22,12 +22,20 @@ struct EntryReadyState {
     result: Option<Result<(Arc<Store>, Arc<Agent>), String>>,
 }
 
+struct EntryLifecycle {
+    refs: usize,
+    evicted: bool,
+}
+
 pub struct UserEntry {
     key: String,
     dir: PathBuf,
     ready_mu: Mutex<EntryReadyState>,
     ready_cv: Condvar,
     stop_handle: Mutex<Option<RuntimeHandle>>,
+    views: Mutex<Option<ViewStore>>,
+    lifecycle: Mutex<EntryLifecycle>,
+    closed: AtomicBool,
     pub writes: Mutex<()>,
     pub view_writes: Mutex<()>,
     pub waiting: AtomicI32,
@@ -44,6 +52,12 @@ impl UserEntry {
             }),
             ready_cv: Condvar::new(),
             stop_handle: Mutex::new(None),
+            views: Mutex::new(None),
+            lifecycle: Mutex::new(EntryLifecycle {
+                refs: 1,
+                evicted: false,
+            }),
+            closed: AtomicBool::new(false),
             writes: Mutex::new(()),
             view_writes: Mutex::new(()),
             waiting: AtomicI32::new(0),
@@ -84,11 +98,17 @@ impl UserEntry {
     }
 
     pub fn open_views(&self, create_if_missing: bool) -> ViewResult<Option<ViewStore>> {
+        let mut vg = self.views.lock();
+        if let Some(ref vs) = *vg {
+            return Ok(Some(vs.clone()));
+        }
         if !create_if_missing && !views_exist(&self.dir) {
             return Ok(None);
         }
         let store = self.store();
-        open_views(&store, &self.dir, false).map(Some)
+        let vs = open_views(&store, &self.dir, false)?;
+        *vg = Some(vs.clone());
+        Ok(Some(vs))
     }
 
     fn wait_ready(&self, ctx: &CallContext) -> Result<(), String> {
@@ -108,8 +128,14 @@ impl UserEntry {
     }
 
     fn close_resources(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
         if let Some(stop) = self.stop_handle.lock().take() {
             stop.stop();
+        }
+        if let Some(vs) = self.views.lock().take() {
+            let _ = vs.close();
         }
         let pair = {
             let g = self.ready_mu.lock();
@@ -122,15 +148,14 @@ impl UserEntry {
     }
 }
 
-struct CachedSlot {
-    entry: Arc<UserEntry>,
-    refs: usize,
-    evicted: bool,
-    closed: bool,
+impl Drop for UserEntry {
+    fn drop(&mut self) {
+        self.close_resources();
+    }
 }
 
 struct RegistryInner {
-    entries: HashMap<String, CachedSlot>,
+    entries: HashMap<String, Arc<UserEntry>>,
     lru: VecDeque<String>, // front = most recently used
     closing: bool,
 }
@@ -184,23 +209,15 @@ impl Registry {
             if g.closing {
                 return Err(ERR_CLOSING_MSG.to_string());
             }
-            if let Some(slot) = g.entries.get_mut(key) {
-                slot.refs += 1;
-                let entry = Arc::clone(&slot.entry);
+            if let Some(existing) = g.entries.get(key) {
+                let entry = Arc::clone(existing);
+                entry.lifecycle.lock().refs += 1;
                 Self::touch_lru(&mut g.lru, key);
                 (entry, false, Vec::new())
             } else {
                 let entry = UserEntry::new(key.to_string(), self.dir(key));
                 g.lru.push_front(key.to_string());
-                g.entries.insert(
-                    key.to_string(),
-                    CachedSlot {
-                        entry: Arc::clone(&entry),
-                        refs: 1,
-                        evicted: false,
-                        closed: false,
-                    },
-                );
+                g.entries.insert(key.to_string(), Arc::clone(&entry));
                 let victims = Self::evict_locked(&mut g, self.limit);
                 (entry, true, victims)
             }
@@ -229,7 +246,7 @@ impl Registry {
             Err(e) => {
                 {
                     let mut g = self.mu.lock();
-                    Self::remove_key_locked(&mut g, key);
+                    Self::remove_entry_locked(&mut g, &entry);
                 }
                 let mut rg = entry.ready_mu.lock();
                 rg.result = Some(Err(e.clone()));
@@ -266,16 +283,14 @@ impl Registry {
     pub fn release(&self, entry: &Arc<UserEntry>) {
         let victims = {
             let mut g = self.mu.lock();
-            if let Some(slot) = g.entries.get_mut(entry.key()) {
-                slot.refs = slot.refs.saturating_sub(1);
-            }
+            let should_close_evicted = {
+                let mut lc = entry.lifecycle.lock();
+                lc.refs = lc.refs.saturating_sub(1);
+                lc.evicted && lc.refs == 0 && !entry.closed.load(Ordering::SeqCst)
+            };
             let mut victims = Self::evict_locked(&mut g, self.limit);
-            // If entry was already removed from g.entries while held, close when no other Arc references remain
-            if !g.entries.contains_key(entry.key()) && Arc::strong_count(entry) <= 2 {
-                // Caller holds 1 Arc (&Arc<UserEntry>); if strong_count == 1, we're the last holder.
-                if Arc::strong_count(entry) == 1 {
-                    victims.push(Arc::clone(entry));
-                }
+            if should_close_evicted {
+                victims.push(Arc::clone(entry));
             }
             victims
         };
@@ -289,13 +304,31 @@ impl Registry {
         lru.push_front(key.to_string());
     }
 
-    fn remove_key_locked(g: &mut RegistryInner, key: &str) -> Option<CachedSlot> {
+    fn remove_entry_locked(g: &mut RegistryInner, entry: &Arc<UserEntry>) {
+        let mut lc = entry.lifecycle.lock();
+        if lc.evicted {
+            return;
+        }
+        lc.evicted = true;
+        drop(lc);
+        if g.entries
+            .get(entry.key())
+            .is_some_and(|cur| Arc::ptr_eq(cur, entry))
+        {
+            g.entries.remove(entry.key());
+            if let Some(pos) = g.lru.iter().position(|k| k == entry.key()) {
+                g.lru.remove(pos);
+            }
+        }
+    }
+
+    fn remove_key_locked(g: &mut RegistryInner, key: &str) -> Option<Arc<UserEntry>> {
         if let Some(pos) = g.lru.iter().position(|k| k == key) {
             g.lru.remove(pos);
         }
-        if let Some(mut slot) = g.entries.remove(key) {
-            slot.evicted = true;
-            Some(slot)
+        if let Some(entry) = g.entries.remove(key) {
+            entry.lifecycle.lock().evicted = true;
+            Some(entry)
         } else {
             None
         }
@@ -310,12 +343,14 @@ impl Registry {
         while idx > 0 && g.entries.len() > limit {
             idx -= 1;
             let key = g.lru[idx].clone();
-            let idle = g.entries.get(&key).is_some_and(|s| s.refs == 0);
+            let idle = g
+                .entries
+                .get(&key)
+                .is_some_and(|e| e.lifecycle.lock().refs == 0);
             if idle {
-                if let Some(mut slot) = Self::remove_key_locked(g, &key) {
-                    if !slot.closed {
-                        slot.closed = true;
-                        victims.push(slot.entry);
+                if let Some(entry) = Self::remove_key_locked(g, &key) {
+                    if !entry.closed.load(Ordering::SeqCst) {
+                        victims.push(entry);
                     }
                 }
             }
@@ -341,11 +376,12 @@ impl Registry {
             g.closing = true;
             g.lru.clear();
             let mut victims = Vec::new();
-            for (_, mut slot) in g.entries.drain() {
-                slot.evicted = true;
-                if slot.refs == 0 && !slot.closed {
-                    slot.closed = true;
-                    victims.push(slot.entry);
+            for (_, entry) in g.entries.drain() {
+                let mut lc = entry.lifecycle.lock();
+                lc.evicted = true;
+                if lc.refs == 0 && !entry.closed.load(Ordering::SeqCst) {
+                    drop(lc);
+                    victims.push(entry);
                 }
             }
             victims

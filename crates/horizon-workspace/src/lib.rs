@@ -45,7 +45,7 @@ pub use lite::DEFAULT_LITE_SOURCE_ID;
 pub use logs::{Event, LogFormat, LogLevel};
 pub use registry::{UserEntry, UserHold};
 pub use scheduler::SchedulerStatus;
-pub use server::{ConsolidationMode, Server, ServerConfig, MIN_ADMIN_TOKEN_LENGTH};
+pub use server::{open_user_store, ConsolidationMode, Server, ServerConfig, MIN_ADMIN_TOKEN_LENGTH};
 pub use stores::{is_user_key, user_key, utf16_units};
 pub use tokens::{
     has_restricted_user_token, IssuedUserToken, UserTokenInfo, USER_TOKEN_PREFIX,

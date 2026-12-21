@@ -16,7 +16,7 @@ use horizon_view::{
     ViewSearchSnapshot, ViewSpec, ViewStore, CURRENT_DELIVERY_POLICY_VERSION,
 };
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
 use crate::engine_events::parse_multi_query_params;
@@ -40,6 +40,47 @@ use crate::v1_records::ViewOwner;
 pub enum ViewCallOutput {
     Value(JsonValue),
     Raw(Vec<u8>),
+}
+
+#[derive(Serialize)]
+struct CanonicalViewDefPayload<'a> {
+    build: bool,
+    #[serde(rename = "expectedRevision")]
+    expected_revision: &'a str,
+    id: &'a str,
+    #[serde(rename = "maxCandidates")]
+    max_candidates: isize,
+    #[serde(rename = "maxCharacters")]
+    max_characters: isize,
+    #[serde(rename = "maxItems")]
+    max_items: isize,
+    preset: &'a str,
+    route: &'static str,
+    scope: String,
+    source: &'a str,
+    task: &'a str,
+    #[serde(rename = "topK")]
+    top_k: isize,
+}
+
+#[derive(Serialize)]
+struct CanonicalViewBuildPayload {
+    #[serde(rename = "expectedRevision")]
+    expected_revision: String,
+    id: String,
+    #[serde(rename = "maxCandidates")]
+    max_candidates: isize,
+    #[serde(rename = "maxCharacters")]
+    max_characters: isize,
+    #[serde(rename = "maxItems")]
+    max_items: isize,
+    preset: String,
+    route: &'static str,
+    scope: String,
+    source: String,
+    task: String,
+    #[serde(rename = "topK")]
+    top_k: isize,
 }
 
 pub async fn decode_view_request<T: for<'de> Deserialize<'de>>(
@@ -316,20 +357,20 @@ impl Server {
                 return view_error(&WorkspaceError::View(ViewError::Invalid));
             }
             if !op_id.is_empty() {
-                let def_payload = json!({
-                    "route": "register",
-                    "build": false,
-                    "id": parsed.id,
-                    "task": parsed.task.trim(),
-                    "source": parsed.source,
-                    "scope": scope_key(parsed.scope),
-                    "topK": top_k,
-                    "maxCandidates": max_candidates,
-                    "maxItems": max_items,
-                    "maxCharacters": max_characters,
-                    "preset": parsed.preset,
-                    "expectedRevision": parsed.expected_revision,
-                });
+                let def_payload = CanonicalViewDefPayload {
+                    build: false,
+                    expected_revision: &parsed.expected_revision,
+                    id: &parsed.id,
+                    max_candidates: parsed.max_candidates,
+                    max_characters: parsed.max_characters,
+                    max_items: parsed.max_items,
+                    preset: &parsed.preset,
+                    route: "register",
+                    scope: scope_key(parsed.scope),
+                    source: &parsed.source,
+                    task: parsed.task.trim(),
+                    top_k: top_k as isize,
+                };
                 reg_req.receipt = Some(WriteReceiptSpec {
                     op_id,
                     action: TARGET_VIEW_REGISTER.to_string(),
@@ -359,19 +400,19 @@ impl Server {
         }
 
         let route_name = if is_build_route { "build" } else { "register" };
-        let canonical_payload = json!({
-            "route": route_name,
-            "id": parsed.id,
-            "task": parsed.task.trim(),
-            "source": parsed.source,
-            "scope": scope_key(parsed.scope.clone()),
-            "topK": top_k,
-            "maxCandidates": max_candidates,
-            "maxItems": max_items,
-            "maxCharacters": max_characters,
-            "preset": parsed.preset,
-            "expectedRevision": parsed.expected_revision,
-        });
+        let canonical_payload = CanonicalViewBuildPayload {
+            expected_revision: parsed.expected_revision.clone(),
+            id: parsed.id.clone(),
+            max_candidates: parsed.max_candidates,
+            max_characters: parsed.max_characters,
+            max_items: parsed.max_items,
+            preset: parsed.preset.clone(),
+            route: route_name,
+            scope: scope_key(parsed.scope.clone()),
+            source: parsed.source.clone(),
+            task: parsed.task.trim().to_string(),
+            top_k: top_k as isize,
+        };
         let view_id = parsed.id;
         let expected_rev = parsed.expected_revision;
         let task_trimmed = parsed.task.trim().to_string();
@@ -500,15 +541,6 @@ impl Server {
                         serde_json::from_str::<ViewSpec>(&vv.spec_json),
                         serde_json::from_str::<ViewSearchSnapshot>(&vv.snapshot_json),
                     ) {
-                        if mask_on && !snap.built_mask {
-                            return Err(WorkspaceError::OpSecurityFence {
-                                op_id: st.op_id.clone(),
-                                result_version: st.result_version.clone(),
-                                reason: "safety_mask_upgraded".to_string(),
-                                message: "Safety masking is enabled on a View built without masking"
-                                    .to_string(),
-                            });
-                        }
                         if let Err(f_err) = verify_snapshot_deliverable(
                             &user.store(),
                             dir,
@@ -587,14 +619,14 @@ impl Server {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_view_publish_op<F>(
+    pub fn execute_view_publish_op<T: Serialize, F>(
         self: &Arc<Self>,
         ctx: &CallContext,
         v: &ViewStore,
         user: &Arc<UserEntry>,
         op_id: &str,
         client_digest: &str,
-        canonical_payload: &JsonValue,
+        canonical_payload: &T,
         view_id: &str,
         seed_wm: Option<&BTreeMap<String, String>>,
         include_op_in_resp: bool,
@@ -622,7 +654,7 @@ impl Server {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_view_publish_op_with_target<F>(
+    pub fn execute_view_publish_op_with_target<T: Serialize, F>(
         self: &Arc<Self>,
         ctx: &CallContext,
         _v: &ViewStore,
@@ -631,7 +663,7 @@ impl Server {
         gate: Option<&Gate>,
         op_id: &str,
         client_digest: &str,
-        canonical_payload: &JsonValue,
+        canonical_payload: &T,
         view_id: &str,
         seed_wm: Option<&BTreeMap<String, String>>,
         include_op_in_resp: bool,

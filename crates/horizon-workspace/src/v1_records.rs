@@ -134,8 +134,8 @@ pub struct V1PutRecordWire {
     pub locator: String,
     #[serde(rename = "eventAt", default, skip_serializing_if = "String::is_empty")]
     pub event_at: String,
-    #[serde(rename = "supersedes", default, skip_serializing_if = "Vec::is_empty")]
-    pub supersedes: Vec<String>,
+    #[serde(rename = "supersedes", default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<Vec<String>>,
     #[serde(rename = "ifVersion", default, skip_serializing_if = "String::is_empty")]
     pub if_version: String,
 }
@@ -155,7 +155,7 @@ impl V1PutRecordWire {
             content: self.content.clone(),
             locator: self.locator.clone(),
             event_at: self.event_at.clone(),
-            supersedes: self.supersedes.clone(),
+            supersedes: self.supersedes.clone().unwrap_or_default(),
             if_version: self.if_version.clone(),
             ..Default::default()
         }
@@ -359,6 +359,14 @@ pub struct SourceRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub request_digest: String,
+    #[serde(skip)]
+    pub doc_supersedes_present: bool,
+    #[serde(skip)]
+    pub upserts_present: bool,
+    #[serde(skip)]
+    pub deletes_present: bool,
+    #[serde(skip)]
+    pub record_ids_present: bool,
 }
 
 impl SourceRequest {
@@ -390,10 +398,10 @@ pub struct V1SourceRequest {
     pub source: Option<V1SourceSpecWire>,
     #[serde(rename = "record", default, skip_serializing_if = "Option::is_none")]
     pub record: Option<V1PutRecordWire>,
-    #[serde(rename = "upserts", default, skip_serializing_if = "Vec::is_empty")]
-    pub upserts: Vec<V1PutRecordWire>,
-    #[serde(rename = "deletes", default, skip_serializing_if = "Vec::is_empty")]
-    pub deletes: Vec<SyncDocumentDelete>,
+    #[serde(rename = "upserts", default, skip_serializing_if = "Option::is_none")]
+    pub upserts: Option<Vec<V1PutRecordWire>>,
+    #[serde(rename = "deletes", default, skip_serializing_if = "Option::is_none")]
+    pub deletes: Option<Vec<SyncDocumentDelete>>,
     #[serde(rename = "sourceId", default, skip_serializing_if = "String::is_empty")]
     pub source_id: String,
     #[serde(rename = "recordId", default, skip_serializing_if = "String::is_empty")]
@@ -418,10 +426,10 @@ pub struct V1SourceRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub origin_source_id: String,
-    #[serde(rename = "chunkIds", default, skip_serializing_if = "Vec::is_empty")]
-    pub chunk_ids: Vec<String>,
-    #[serde(rename = "recordIds", default, skip_serializing_if = "Vec::is_empty")]
-    pub record_ids: Vec<String>,
+    #[serde(rename = "chunkIds", default, skip_serializing_if = "Option::is_none")]
+    pub chunk_ids: Option<Vec<String>>,
+    #[serde(rename = "recordIds", default, skip_serializing_if = "Option::is_none")]
+    pub record_ids: Option<Vec<String>>,
     #[serde(
         rename = "attachmentId",
         default,
@@ -450,22 +458,37 @@ pub struct V1SourceRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub request_digest: String,
+    #[serde(skip)]
+    pub doc_supersedes_present: bool,
+    #[serde(skip)]
+    pub upserts_present: bool,
+    #[serde(skip)]
+    pub deletes_present: bool,
+    #[serde(skip)]
+    pub record_ids_present: bool,
 }
 
 impl V1SourceRequest {
     pub fn to_internal_request(&self) -> SourceRequest {
-        let mut merged_chunk_ids = self.record_ids.clone();
-        if !self.chunk_ids.is_empty() {
-            merged_chunk_ids = Vec::with_capacity(self.chunk_ids.len() + self.record_ids.len());
-            merged_chunk_ids.extend(self.chunk_ids.iter().cloned());
-            merged_chunk_ids.extend(self.record_ids.iter().cloned());
-        }
+        let chunk_ids = self.chunk_ids.as_deref().unwrap_or(&[]);
+        let (merged_chunk_ids, record_ids_present) = if !chunk_ids.is_empty() {
+            let rids = self.record_ids.as_deref().unwrap_or(&[]);
+            let mut merged = Vec::with_capacity(chunk_ids.len() + rids.len());
+            merged.extend_from_slice(chunk_ids);
+            merged.extend_from_slice(rids);
+            (merged, true)
+        } else if let Some(ref rids) = self.record_ids {
+            (rids.clone(), true)
+        } else {
+            (Vec::new(), false)
+        };
         let mut out = SourceRequest {
             after: self.after.clone(),
             limit: self.limit,
             user_id: self.user_id.clone(),
             key: self.key.clone(),
-            deletes: self.deletes.clone(),
+            deletes: self.deletes.clone().unwrap_or_default(),
+            deletes_present: self.deletes.is_some(),
             source_id: self.source_id.clone(),
             document_id: self.record_id.clone(),
             if_version: self.if_version.clone(),
@@ -473,6 +496,7 @@ impl V1SourceRequest {
             target_source_id: self.target_source_id.clone(),
             origin_source_id: self.origin_source_id.clone(),
             record_ids: merged_chunk_ids,
+            record_ids_present,
             attachment_id: self.attachment_id.clone(),
             mandatory: self.mandatory,
             supersedes_id: self.supersedes_id.clone(),
@@ -489,14 +513,17 @@ impl V1SourceRequest {
             if out.source_id.is_empty() {
                 out.source_id = put.source_id.clone();
             }
+            out.doc_supersedes_present = rec.supersedes.is_some();
             out.document = Some(put);
         }
-        if !self.upserts.is_empty() {
-            out.upserts = self
-                .upserts
-                .iter()
-                .map(|u| u.to_store_put(&self.source_id))
-                .collect();
+        if let Some(ref ups) = self.upserts {
+            if !ups.is_empty() {
+                out.upserts = ups
+                    .iter()
+                    .map(|u| u.to_store_put(&self.source_id))
+                    .collect();
+                out.upserts_present = true;
+            }
         }
         out
     }

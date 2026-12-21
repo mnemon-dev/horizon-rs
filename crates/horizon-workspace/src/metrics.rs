@@ -126,9 +126,6 @@ pub struct LabeledFloats {
 
 impl LabeledFloats {
     pub fn add(&self, label: impl Into<String>, v: f64) {
-        if v == 0.0 {
-            return;
-        }
         *self.counts.lock().entry(label.into()).or_insert(0.0) += v;
     }
 
@@ -330,6 +327,24 @@ impl Metrics {
         self.jobs.add(outcome, 1);
     }
 
+    pub fn added(&self, by_role: &BTreeMap<String, usize>) {
+        for (role, &n) in by_role {
+            self.messages.add(role, n as i64);
+        }
+    }
+
+    pub fn masked(&self, hidden: &std::collections::HashMap<String, usize>) {
+        for (kind, &n) in hidden {
+            self.masked_values.add(kind, n as i64);
+        }
+    }
+
+    pub fn delivered(&self, items: &[crate::items::SearchItem]) {
+        let chars: usize = items.iter().map(|it| it.content.chars().count()).sum();
+        self.delivered_items.lock().observe(items.len() as f64);
+        self.delivered_chars.lock().observe(chars as f64);
+    }
+
     pub fn record_model_attempt(
         &self,
         kind: &str,
@@ -365,7 +380,7 @@ impl Metrics {
     }
 
     pub fn render_prometheus(&self, state: &ScrapedState) -> String {
-        let mut out = String::with_capacity(8192);
+        let mut out = String::with_capacity(12288);
 
         write_counter(
             &mut out,
@@ -388,13 +403,13 @@ impl Metrics {
         write_counter(
             &mut out,
             "mnemon_aml_search_no_evidence_total",
-            "Searches whose read, run whole, found nothing the reply needs.",
+            "Searches whose read, run whole, found nothing the reply needs: JEV called no record and no consolidated block needed.",
             &[("", self.no_evidence.load(Ordering::Relaxed) as f64)],
         );
         write_counter(
             &mut out,
             "mnemon_aml_admin_auth_failures_total",
-            "Admin requests refused with 401.",
+            "Admin requests refused with 401 because they lacked the admin token or carried a wrong one.",
             &[("", self.admin_auth_failures.load(Ordering::Relaxed) as f64)],
         );
 
@@ -411,22 +426,60 @@ impl Metrics {
         write_counter_owned(
             &mut out,
             "mnemon_aml_consolidation_batches_total",
-            "Batches of records by outcome.",
+            "Batches of records by outcome: folded (taken off the pending records, those given up on included), deferred (left pending because linking failed) and dropped (drops: a batch, or half of a split one, the layer gave up on).",
             &batch_series,
         );
 
-        let req_series: Vec<(String, f64)> = self
+        let msg_series: Vec<(String, f64)> = self
+            .messages
+            .snapshot()
+            .into_iter()
+            .map(|(role, n)| (format!("role={}", prom_quote(&role)), n as f64))
+            .collect();
+        if !msg_series.is_empty() {
+            write_counter_owned(
+                &mut out,
+                "mnemon_aml_add_messages_total",
+                "Messages Adds stored, by role: user, assistant, system, tool, a role the role reading names, or other.",
+                &msg_series,
+            );
+        }
+
+        let mut read_series: Vec<(String, f64)> = self
+            .reading
+            .snapshot()
+            .into_iter()
+            .filter_map(|(k, n)| {
+                let (role, outcome) = k.split_once('\0')?;
+                Some((
+                    format!("outcome={},role={}", prom_quote(outcome), prom_quote(role)),
+                    n as f64,
+                ))
+            })
+            .collect();
+        read_series.sort_by(|a, b| a.0.cmp(&b.0));
+        if !read_series.is_empty() {
+            write_counter_owned(
+                &mut out,
+                "mnemon_aml_consolidation_read_units_total",
+                "UTF-16 units of conversation lines consolidation read or passed over by its role reading, by role and outcome (read, skipped).",
+                &read_series,
+            );
+        }
+
+        let mut req_series: Vec<(String, f64)> = self
             .requests
             .snapshot()
             .into_iter()
             .filter_map(|(k, v)| {
                 let (route, code) = k.split_once('\0')?;
                 Some((
-                    format!("route={},code={}", prom_quote(route), prom_quote(code)),
+                    format!("code={},route={}", prom_quote(code), prom_quote(route)),
                     v as f64,
                 ))
             })
             .collect();
+        req_series.sort_by(|a, b| a.0.cmp(&b.0));
         if !req_series.is_empty() {
             write_counter_owned(
                 &mut out,
@@ -462,6 +515,95 @@ impl Metrics {
             &shed_series,
         );
 
+        let partial_series: Vec<(String, f64)> = self
+            .partial_stages
+            .snapshot()
+            .into_iter()
+            .map(|(stage, v)| (format!("stage={}", prom_quote(&stage)), v as f64))
+            .collect();
+        if !partial_series.is_empty() {
+            write_counter_owned(
+                &mut out,
+                "mnemon_aml_search_partial_total",
+                "Stages of a Search's read that fell back, counting each stage once per Search.",
+                &partial_series,
+            );
+        }
+
+        let masked_series: Vec<(String, f64)> = self
+            .masked_values
+            .snapshot()
+            .into_iter()
+            .map(|(kind, v)| (format!("kind={}", prom_quote(&kind)), v as f64))
+            .collect();
+        if !masked_series.is_empty() {
+            write_counter_owned(
+                &mut out,
+                "mnemon_aml_search_masked_total",
+                "Sensitive values safety.mask hid in what Searches handed out, by kind: card, ssn, iban, secret, password, email, phone, account, passport, license.",
+                &masked_series,
+            );
+        }
+
+        let mut attempt_series: Vec<(String, f64)> = self
+            .attempts
+            .snapshot()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let mut parts = k.splitn(3, '\0');
+                let kind = parts.next()?;
+                let class = parts.next()?;
+                let outcome = parts.next()?;
+                Some((
+                    format!(
+                        "class={},kind={},outcome={}",
+                        prom_quote(class),
+                        prom_quote(kind),
+                        prom_quote(outcome)
+                    ),
+                    v as f64,
+                ))
+            })
+            .collect();
+        attempt_series.sort_by(|a, b| a.0.cmp(&b.0));
+        if !attempt_series.is_empty() {
+            write_counter_owned(
+                &mut out,
+                "mnemon_aml_model_attempts_total",
+                "Attempts of model calls, by provider kind, call class and outcome.",
+                &attempt_series,
+            );
+        }
+
+        write_histogram_vec(
+            &mut out,
+            "mnemon_aml_model_attempt_seconds",
+            "Time the caller waited for an attempt that went to the provider.",
+            &self.attempt_seconds.snapshot(),
+            |k| {
+                let (kind, class) = k.split_once('\0')?;
+                Some(vec![
+                    ("class", prom_quote(class)),
+                    ("kind", prom_quote(kind)),
+                ])
+            },
+        );
+
+        let retry_series: Vec<(String, f64)> = self
+            .retries
+            .snapshot()
+            .into_iter()
+            .map(|(kind, v)| (format!("kind={}", prom_quote(&kind)), v as f64))
+            .collect();
+        if !retry_series.is_empty() {
+            write_counter_owned(
+                &mut out,
+                "mnemon_aml_model_retries_total",
+                "Attempts after a call's first that went to the provider.",
+                &retry_series,
+            );
+        }
+
         let job_series: Vec<(String, f64)> = self
             .jobs
             .snapshot()
@@ -475,12 +617,64 @@ impl Metrics {
             &job_series,
         );
 
+        let mut spend_series: Vec<(String, f64)> = self
+            .model_spend
+            .snapshot()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let (kind, class) = k.split_once('\0')?;
+                Some((
+                    format!("class={},kind={}", prom_quote(class), prom_quote(kind)),
+                    v,
+                ))
+            })
+            .collect();
+        spend_series.sort_by(|a, b| a.0.cmp(&b.0));
+        if !spend_series.is_empty() {
+            write_counter_owned(
+                &mut out,
+                "mnemon_aml_model_spend_total",
+                "Spend of model calls as the budget charges it (every input token at the cache-miss price), in the account's currency (deepseek CNY, jev USD), by provider kind and call class (interactive: a Search's read; flush: the tail a Search folds first; background: consolidation jobs).",
+                &spend_series,
+            );
+        }
+
+        let mut token_series: Vec<(String, f64)> = self
+            .model_tokens
+            .snapshot()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let mut parts = k.splitn(3, '\0');
+                let kind = parts.next()?;
+                let class = parts.next()?;
+                let tok_type = parts.next()?;
+                Some((
+                    format!(
+                        "class={},kind={},type={}",
+                        prom_quote(class),
+                        prom_quote(kind),
+                        prom_quote(tok_type)
+                    ),
+                    v,
+                ))
+            })
+            .collect();
+        token_series.sort_by(|a, b| a.0.cmp(&b.0));
+        if !token_series.is_empty() {
+            write_counter_owned(
+                &mut out,
+                "mnemon_aml_model_tokens_total",
+                "Tokens of model calls, by provider kind, call class and type: input (all input tokens), cached (the input tokens the provider served from its cache, billed lower: DeepSeek's prompt_cache_hit_tokens) and output.",
+                &token_series,
+            );
+        }
+
         write_histogram_vec(
             &mut out,
             "mnemon_aml_request_duration_seconds",
-            "Time to answer a request.",
+            "Time to answer a request, queueing for a slot included.",
             &self.duration.snapshot(),
-            |k| Some(format!("route={}", prom_quote(k))),
+            |k| Some(vec![("route", prom_quote(k))]),
         );
 
         let items_h = self.delivered_items.lock().clone();
@@ -501,14 +695,14 @@ impl Metrics {
         write_single_histogram(
             &mut out,
             "mnemon_aml_search_flush_seconds",
-            "Time a Search spent folding what was pending before it read.",
+            "Time a Search spent folding what was pending before it read, when it folded anything.",
             &flush_h,
         );
 
         write_gauge(
             &mut out,
             "mnemon_aml_consolidation_queued",
-            "Users queued for a consolidation job.",
+            "Users queued for a consolidation job (always 0 unless consolidation is background).",
             state.queue.queued as f64,
         );
         write_gauge(
@@ -526,19 +720,19 @@ impl Metrics {
         write_gauge(
             &mut out,
             "mnemon_aml_consolidation_oldest_queued_seconds",
-            "Age of the oldest work not yet consolidated.",
+            "Age of the oldest work not yet consolidated: queued, running or backing off since a notification no successful job has covered.",
             (state.queue.oldest_queued as f64) / 1e9,
         );
         write_gauge(
             &mut out,
             "mnemon_aml_consolidation_max_backlog_characters",
-            "Largest backlog of any user.",
+            "Largest backlog of any user, in the characters a job reads.",
             state.queue.max_backlog as f64,
         );
         write_gauge(
             &mut out,
             "mnemon_aml_consolidation_lag_bound_characters",
-            "Backlog above which an Add waits for consolidation.",
+            "Backlog, in characters, above which an Add waits for consolidation (always 0 unless consolidation is background).",
             state.lag_bound as f64,
         );
         write_gauge(
@@ -562,7 +756,7 @@ impl Metrics {
             write_gauge_owned(
                 &mut out,
                 "mnemon_aml_breaker_open",
-                "1 while a provider kind's circuit breaker refuses calls, else 0.",
+                "1 while a provider kind's circuit breaker refuses calls, else 0 (1 if any breaker of the kind does).",
                 &b_series,
             );
         }
@@ -592,13 +786,13 @@ impl Metrics {
             write_gauge_owned(
                 &mut out,
                 "mnemon_aml_budget_held",
-                "Held by unresolved reservations of a paid account.",
+                "Held by unresolved reservations of a paid account, in its currency.",
                 &held,
             );
             write_gauge_owned(
                 &mut out,
                 "mnemon_aml_budget_cap",
-                "Cap of a paid account.",
+                "Cap of a paid account, in its currency.",
                 &cap,
             );
         }
@@ -607,13 +801,13 @@ impl Metrics {
             write_gauge(
                 &mut out,
                 "mnemon_aml_stores",
-                "User stores in the data root.",
+                "User stores in the data root, from the latest scan of it (at most 60 seconds old).",
                 count as f64,
             );
             write_gauge(
                 &mut out,
                 "mnemon_aml_store_bytes",
-                "Bytes of the regular files of the user stores in the data root.",
+                "Bytes of the regular files of the user stores in the data root, from the latest scan of it (at most 60 seconds old).",
                 bytes as f64,
             );
         }
@@ -691,22 +885,47 @@ fn write_histogram_vec(
     name: &str,
     help: &str,
     map: &BTreeMap<String, HistogramData>,
-    fmt_labels: impl Fn(&str) -> Option<String>,
+    extract_labels: impl Fn(&str) -> Option<Vec<(&'static str, String)>>,
 ) {
-    if map.is_empty() {
+    let mut entries: Vec<(Vec<(&'static str, String)>, &HistogramData)> = map
+        .iter()
+        .filter_map(|(k, h)| {
+            let mut pairs = extract_labels(k)?;
+            pairs.sort_by_key(|(ln, _)| *ln);
+            Some((pairs, h))
+        })
+        .collect();
+    if entries.is_empty() {
         return;
     }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let fmt_pairs = |pairs: &[(&'static str, String)], le_val: Option<&str>| -> String {
+        let mut all: Vec<(&str, String)> = pairs
+            .iter()
+            .map(|(ln, lv)| (*ln, lv.clone()))
+            .collect();
+        if let Some(le) = le_val {
+            all.push(("le", format!("\"{le}\"")));
+        }
+        all.into_iter()
+            .map(|(ln, lv)| format!("{ln}={lv}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} histogram");
-    for (k, h) in map {
-        let Some(labels) = fmt_labels(k) else {
-            continue;
-        };
+    for (pairs, h) in entries {
         for (i, &b) in h.buckets.iter().enumerate() {
-            let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{b}\"}} {}", h.counts[i]);
+            let b_str = b.to_string();
+            let labels = fmt_pairs(&pairs, Some(&b_str));
+            let _ = writeln!(out, "{name}_bucket{{{labels}}} {}", h.counts[i]);
         }
-        let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {}", h.count);
-        let _ = writeln!(out, "{name}_sum{{{labels}}} {}", h.sum);
-        let _ = writeln!(out, "{name}_count{{{labels}}} {}", h.count);
+        let inf_labels = fmt_pairs(&pairs, Some("+Inf"));
+        let _ = writeln!(out, "{name}_bucket{{{inf_labels}}} {}", h.count);
+        let base_labels = fmt_pairs(&pairs, None);
+        let _ = writeln!(out, "{name}_sum{{{base_labels}}} {}", h.sum);
+        let _ = writeln!(out, "{name}_count{{{base_labels}}} {}", h.count);
     }
 }

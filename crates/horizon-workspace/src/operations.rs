@@ -35,7 +35,7 @@ use crate::middleware::{new_request_id, Gate};
 use crate::private_files::decode_strict;
 use crate::registry::UserEntry;
 use crate::server::Server;
-use crate::stores::{is_user_key, parse_strict_query, user_key};
+use crate::stores::{is_user_key, parse_url_query, user_key};
 use crate::v1_records::ViewOwner;
 
 #[derive(Clone)]
@@ -445,14 +445,7 @@ pub struct OpFlightState {
     pub done: bool,
     pub result_json: Vec<u8>,
     pub status: OperationStatus,
-    pub err_msg: Option<String>,
-    pub is_unknown: bool,
-    pub is_failed_replay: bool,
-    pub is_missing_result: bool,
-    pub is_digest_mismatch: bool,
-    pub is_target_in_progress: bool,
-    pub is_step_aborted: bool,
-    pub fence: Option<(String, String, String, String)>,
+    pub err: Option<WorkspaceError>,
 }
 
 pub struct OpFlight {
@@ -473,14 +466,7 @@ impl OpFlight {
                 done: false,
                 result_json: Vec::new(),
                 status: OperationStatus::default(),
-                err_msg: None,
-                is_unknown: false,
-                is_failed_replay: false,
-                is_missing_result: false,
-                is_digest_mismatch: false,
-                is_target_in_progress: false,
-                is_step_aborted: false,
-                fence: None,
+                err: None,
             }),
             cv: Condvar::new(),
         })
@@ -495,79 +481,13 @@ impl OpFlight {
         let mut g = self.state.lock();
         g.result_json = result_json;
         g.status = status;
-        if let Some(e) = err {
-            g.err_msg = Some(e.to_string());
-            match e {
-                WorkspaceError::OpUnknown { .. } => g.is_unknown = true,
-                WorkspaceError::OpFailedReplay { .. } => g.is_failed_replay = true,
-                WorkspaceError::OpSucceededMissingResult { .. } => g.is_missing_result = true,
-                WorkspaceError::OpSecurityFence {
-                    op_id,
-                    result_version,
-                    reason,
-                    message,
-                } => {
-                    g.fence = Some((
-                        op_id.clone(),
-                        result_version.clone(),
-                        reason.clone(),
-                        message.clone(),
-                    ));
-                }
-                _ => {
-                    g.is_digest_mismatch = e.is_op_digest_mismatch();
-                    g.is_target_in_progress = e.is_target_operation_in_progress();
-                    g.is_step_aborted = e.is_step_aborted();
-                }
-            }
-        }
+        g.err = err.cloned();
         g.done = true;
         self.cv.notify_all();
     }
 
     fn reconstruct_err(&self, g: &OpFlightState) -> Option<WorkspaceError> {
-        let msg = g.err_msg.as_ref()?;
-        if g.is_unknown {
-            return Some(WorkspaceError::OpUnknown {
-                op_id: self.op_id.clone(),
-                status: g.status.clone(),
-            });
-        }
-        if g.is_failed_replay {
-            return Some(WorkspaceError::OpFailedReplay {
-                op_id: self.op_id.clone(),
-                status: g.status.clone(),
-            });
-        }
-        if g.is_missing_result {
-            return Some(WorkspaceError::OpSucceededMissingResult {
-                op_id: self.op_id.clone(),
-                status: g.status.clone(),
-            });
-        }
-        if let Some((op_id, rv, reason, message)) = &g.fence {
-            return Some(WorkspaceError::OpSecurityFence {
-                op_id: op_id.clone(),
-                result_version: rv.clone(),
-                reason: reason.clone(),
-                message: message.clone(),
-            });
-        }
-        if g.is_digest_mismatch {
-            return Some(WorkspaceError::Store(StoreError::OpDigestMismatch));
-        }
-        if g.is_target_in_progress {
-            return Some(WorkspaceError::Store(
-                StoreError::TargetOperationInProgress,
-            ));
-        }
-        if g.is_step_aborted {
-            return Some(WorkspaceError::Llm(LlmError::new(
-                horizon_llm::FLAG_STEP_ABORTED,
-                msg.clone(),
-            )));
-        }
-        Some(WorkspaceError::Other(msg.clone()))
+        g.err.clone()
     }
 }
 
@@ -597,8 +517,29 @@ pub struct OpHooks<'a> {
         Option<Box<dyn FnOnce(&Transaction<'_>) -> StoreResult<()> + Send + 'a>>,
 }
 
+/// Escapes `<`, `>`, `&`, `U+2028`, and `U+2029` inside `serde_json` output so the byte
+/// representation matches Go 1.24's `encoding/json.Marshal`.
+pub fn go_json_marshal_bytes<T: Serialize>(payload: &T) -> Vec<u8> {
+    let raw = serde_json::to_string(payload).unwrap_or_default();
+    if !raw.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
+        return raw.into_bytes();
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out.into_bytes()
+}
+
 pub fn canonical_request_digest<T: Serialize>(payload: &T) -> String {
-    let raw = serde_json::to_vec(payload).unwrap_or_default();
+    let raw = go_json_marshal_bytes(payload);
     let sum = Sha256::digest(&raw);
     format!("sha256:{}", hex::encode(sum))
 }
@@ -1103,7 +1044,6 @@ impl Server {
             runner.set_next_index(existing.steps.len());
         }
         let op_ctx = with_op_runner(ctx, &runner);
-        store.set_embed_hook(Some(make_store_embed_hook()));
         let _embed_guard =
             EmbedOpScopeGuard::enter(Arc::downgrade(self), op_ctx.clone(), Arc::clone(&runner));
 
@@ -1339,8 +1279,7 @@ impl Server {
         AxumPath(op_id_raw): AxumPath<String>,
         req: Request,
     ) -> Response {
-        let query_map =
-            parse_strict_query(req.uri().query().unwrap_or("")).unwrap_or_default();
+        let query_map = parse_url_query(req.uri().query().unwrap_or(""));
         let mut owner = ViewOwner {
             user_id: query_map.get("userId").cloned().unwrap_or_default(),
             key: query_map.get("key").cloned().unwrap_or_default(),
