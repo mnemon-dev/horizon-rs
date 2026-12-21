@@ -2,7 +2,6 @@ use crate::engine::{ConsolidateDrop, ConsolidateRequest, ConsolidateResult, Engi
 use crate::fold::{batch_section, is_counted_error, next_batch, FoldSpec};
 use crate::interactions::{join_turn, turn_group_end};
 use crate::layered_link::LinkCounts;
-use crate::maintenance::apply_maintenance;
 use crate::{go_escape_json_html, CallContext, ConsolidateError};
 use horizon_llm::{Completer, CancelHandle};
 use horizon_safety::{sha256_hex, Usage};
@@ -750,13 +749,6 @@ impl Engine {
     ) -> Result<Option<ConsolidateError>, ConsolidateError> {
         let settings = self.config.as_ref().unwrap();
         let eligible = pending_for_targets(&state.pending, target_set);
-        if let Some(ref plan) = req.managed {
-            let aliases = apply_maintenance(state, &eligible, plan)?;
-            *dirty = true;
-            result.managed_threads = aliases;
-            result.folded += 1;
-            return Ok(None);
-        }
         let batches = self.plan_extractions(
             ctx,
             model,

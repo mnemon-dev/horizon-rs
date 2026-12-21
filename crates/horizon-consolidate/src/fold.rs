@@ -7,6 +7,7 @@ use crate::interactions::{
     group_turns, interaction_batch, interaction_section, message_span, standing_evidence,
 };
 use crate::layered::FoldJob;
+use crate::maintenance::{apply_maintenance, Maintenance};
 use crate::role_reading::{trim_js_space, RoleReading, READ_EXCERPT, READ_FULL, READ_IGNORE};
 use crate::{CallContext, ConsolidateError};
 use chrono::NaiveDate;
@@ -14,8 +15,9 @@ use horizon_llm::{counted_error, Completer};
 use horizon_safety::{is_js_space, js_len, js_slice};
 use horizon_store::{
     compare_event_at, empty_timeline_state, js_log, memory_size, normalize_fact_value_chain,
-    pending_for_targets, source_batch_ready, Directive, Event, FactValue, GetRequest,
-    PendingRecord, RecordValue, Scope, Thread, TimelineMemory, TimelineState,
+    pending_for_targets, source_batch_ready, source_document_identity, valid_source_id, Directive,
+    Event, FactValue, GetRequest, Head, PendingRecord, RecordValue, Scope, Thread, TimelineMemory,
+    TimelineState,
 };
 use regex::Regex;
 use serde_json::{Map as JsonMap, Value};
@@ -877,6 +879,54 @@ impl Engine {
         let read_start = Instant::now();
         let reading = self.role_reading();
         let mut tally = BTreeMap::new();
+        if let Some(ref plan) = req.managed {
+            let (revision, visited, total_fresh, selected_pending) = self.read_managed_records(
+                ctx,
+                &req.scope,
+                &mut state,
+                &reading,
+                Some(&mut tally),
+                &target_set,
+                plan,
+            )?;
+            timings.read_records_ms = read_start.elapsed().as_micros() as f64 / 1000.0;
+
+            *result = ConsolidateResult {
+                revision,
+                visited,
+                timings: Some(timings),
+                ..ConsolidateResult::default()
+            };
+            if !tally.is_empty() {
+                result.reading = tally;
+            }
+            let before = memory_size(&state.memory) as isize;
+            let mut eligible = pending_for_targets(&state.pending, &target_set);
+            eligible.extend(selected_pending.iter().cloned());
+            let aliases = apply_maintenance(&mut state, &eligible, plan)?;
+            result.managed_threads = aliases;
+            result.folded += 1;
+
+            let save_start = Instant::now();
+            overlay.save_timelines(req.scope.clone(), &token, state.clone())?;
+            if let Some(ref mut t) = result.timings {
+                t.save_ms += save_start.elapsed().as_micros() as f64 / 1000.0;
+                t.total_ms = total_start.elapsed().as_micros() as f64 / 1000.0;
+            }
+            let settled_from_fresh = selected_pending
+                .iter()
+                .filter(|p| {
+                    state
+                        .source_processed
+                        .get(&p.id)
+                        .is_some_and(|sp| !sp.failed && sp.version == p.version)
+                })
+                .count();
+            result.added = (memory_size(&state.memory) as isize) - before;
+            result.remaining = pending_for_targets(&state.pending, &target_set).len()
+                + total_fresh.saturating_sub(settled_from_fresh);
+            return Ok(());
+        }
         let (revision, read, unread) = self.read_new_records(
             ctx,
             &req.scope,
@@ -1192,6 +1242,120 @@ impl Engine {
         }
         interleave_sort_pending_records(&mut state.pending);
         Ok((revision, read, 0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_managed_records(
+        &self,
+        ctx: &CallContext,
+        scope: &Scope,
+        state: &mut TimelineState,
+        reading: &RoleReading,
+        mut tally: Option<&mut BTreeMap<String, ReadUnits>>,
+        target_set: &HashMap<String, bool>,
+        plan: &Maintenance,
+    ) -> Result<(String, usize, usize, Vec<PendingRecord>), ConsolidateError> {
+        let Some(ref store) = self.store else {
+            return Ok((String::new(), 0, 0, Vec::new()));
+        };
+        let (revision, heads) = store.heads("", scope.clone())?;
+        let mut fresh = store.source_work_for_targets(&revision, &heads, state, target_set)?;
+        fresh.sort_by(|x, y| x.version.cmp(&y.version));
+        let total_fresh = fresh.len();
+
+        let mut wanted_ids = HashSet::new();
+        let mut wanted_prefixes: Vec<(String, String)> = Vec::new();
+        let mut seen_docs = HashSet::new();
+        for w in &plan.evidence {
+            if !valid_source_id(&w.source) || w.document.is_empty() || w.document.len() > 512 {
+                continue;
+            }
+            let doc_ident = source_document_identity(&w.source, &w.document);
+            if seen_docs.insert((w.source.clone(), doc_ident.clone())) {
+                if let Ok(doc) = store.get_source_document_at(&revision, &w.source, &w.document) {
+                    for r in doc.records {
+                        wanted_ids.insert(r.id);
+                    }
+                }
+                wanted_prefixes.push((w.source.clone(), format!("{doc_ident}-")));
+            }
+        }
+
+        let selected_heads: Vec<Head> = fresh
+            .into_iter()
+            .filter(|h| {
+                wanted_ids.contains(&h.id)
+                    || wanted_prefixes
+                        .iter()
+                        .any(|(src, pfx)| h.source_id == *src && h.id.starts_with(pfx))
+            })
+            .collect();
+
+        let mut out = Vec::with_capacity(selected_heads.len());
+        let mut visited = 0usize;
+        for part in selected_heads.chunks(500) {
+            if let Some(e) = ctx.err() {
+                return Err(ConsolidateError::Llm(e));
+            }
+            let ids: Vec<String> = part.iter().map(|h| h.id.clone()).collect();
+            let snapshot = store.get(GetRequest {
+                revision: revision.clone(),
+                ids: Some(ids),
+            })?;
+            let mut values: HashMap<String, RecordValue> =
+                HashMap::with_capacity(snapshot.records.len());
+            for raw in &snapshot.records {
+                if let Ok(val) = serde_json::from_str::<RecordValue>(raw) {
+                    values.insert(val.id.clone(), val);
+                }
+            }
+            for head in part {
+                if let Some(value) = values.get(&head.id) {
+                    let syn = value
+                        .data
+                        .get("syntheticOrigin")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if syn.is_empty() {
+                        let msg_reading = self.message_reading(reading, value);
+                        if let Some((header, body)) = readable(
+                            &msg_reading,
+                            &value.title,
+                            &value.content,
+                            &value.data,
+                            tally.as_deref_mut(),
+                        ) {
+                            let event_at = extract_record_event_at(value);
+                            let explicit_event_at = has_explicit_record_event_at(value);
+                            let mut pending = PendingRecord {
+                                span: message_span(value, &body),
+                                batch_start: false,
+                                id: head.id.clone(),
+                                header,
+                                text: body,
+                                event_at,
+                                explicit_event_at,
+                                version: 0,
+                                source_id: String::new(),
+                                checkpoint: 0,
+                            };
+                            if !head.source_id.is_empty() {
+                                pending.version = head.version;
+                                pending.source_id = head.source_id.clone();
+                                pending.checkpoint = *state
+                                    .source_checkpoints
+                                    .get(&head.source_id)
+                                    .unwrap_or(&0);
+                            }
+                            out.push(pending);
+                        }
+                    }
+                }
+                visited += 1;
+            }
+        }
+        interleave_sort_pending_records(&mut out);
+        Ok((revision, visited, total_fresh, out))
     }
 
     #[allow(clippy::too_many_arguments)]

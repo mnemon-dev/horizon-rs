@@ -691,3 +691,100 @@ async fn test_sse_events_tenant_filtering() {
     let _ = server_task.await;
     srv.close().await.expect("close");
 }
+
+#[tokio::test]
+async fn test_maintain_succeeds_beyond_160k_unconsolidated_source_backlog() {
+    let tmp = TempDir::new();
+    let owner_key = "maint-large-owner-key";
+    let admin_tok = "admin-secret-token-0123456789abcdef0123456789";
+    let (srv, router, _) = build_test_router(
+        tmp.path.clone(),
+        owner_key,
+        admin_tok,
+        ConsolidationMode::Off,
+    );
+
+    for idx in 0..38usize {
+        let mut msg = String::new();
+        for line in 0..10usize {
+            msg.push_str(&format!("backlog-{idx}-{line}: {}\n", "a".repeat(500)));
+        }
+        let (st, body) = send_json(
+            &router,
+            Method::POST,
+            "/v1/write",
+            Some(owner_key),
+            Some(json!({
+                "userId": "u-large",
+                "sourceId": "long-session",
+                "record": {
+                    "id": format!("m-{idx:03}"),
+                    "role": "assistant",
+                    "content": msg,
+                    "eventAt": "2026-12-21T10:00:00Z",
+                    "position": {"session": "s-large", "ordinal": idx + 1}
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "backlog write {idx}: {body}");
+    }
+
+    let mut tail_doc = String::new();
+    for line in 0..24usize {
+        tail_doc.push_str(&format!("target-line-{line}: {}\n", "b".repeat(530)));
+    }
+    let (st_tail, body_tail) = send_json(
+        &router,
+        Method::POST,
+        "/v1/write",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u-large",
+            "sourceId": "long-session",
+            "record": {
+                "id": "m-target",
+                "role": "assistant",
+                "content": tail_doc,
+                "eventAt": "2026-12-21T12:00:00Z",
+                "position": {"session": "s-large", "ordinal": 99}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_tail, StatusCode::OK, "tail write: {body_tail}");
+
+    use sha2::{Digest, Sha256};
+    let tail_hash = hex::encode(Sha256::digest(tail_doc.as_bytes()));
+    let (st_maint, maint_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/maintain",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u-large",
+            "opId": "op-maint-beyond-160k",
+            "plan": {
+                "evidence": [{
+                    "source": "long-session",
+                    "document": "m-target",
+                    "hash": tail_hash,
+                    "start": 0,
+                    "end": tail_doc.len()
+                }],
+                "changes": [{
+                    "kind": "event",
+                    "thread": "new:1",
+                    "title": "长会话定向证据维护",
+                    "text": "即使同源存在超过 160k 未整理消息，定向引用依然精确落库。",
+                    "evidence": [0]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_maint, StatusCode::OK, "maintain beyond 160k failed: {maint_body}");
+    assert_eq!(maint_body["threads"]["new:1"], "T1");
+
+    srv.close().await.expect("close");
+}

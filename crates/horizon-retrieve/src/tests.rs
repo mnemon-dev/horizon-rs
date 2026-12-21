@@ -408,6 +408,266 @@ fn test_allow_model_free_zero_llm_and_manual_maintain_without_llm() {
 }
 
 #[test]
+fn test_maintain_beyond_fold_budget_and_half_queued_pending_recovery() {
+    let dir = TestDir::new();
+    let st = Arc::new(open(dir.path().join("records.db"), false).expect("open store"));
+    let ctx = CallContext::background();
+
+    let mut cfg = Config {
+        version: 1,
+        strategy: STRATEGY_SIMPLE.to_string(),
+        mode: "full".to_string(),
+        allow_model_free: true,
+        consolidation: Some(ConsolidateConfig {
+            mode: MODE_LAYERED.to_string(),
+            ..ConsolidateConfig::default()
+        }),
+        ..Config::default()
+    };
+    cfg.apply_mode_defaults();
+
+    let agent = open_with_models(Arc::clone(&st), dir.str_path(), cfg, false, Models::default())
+        .expect("open_with_models zero-LLM");
+
+    agent
+        .register_source(RegisterSourceRequest {
+            spec: SourceSpec {
+                id: "session-long".to_string(),
+                kind: "session".to_string(),
+                writes: "append".to_string(),
+                consolidation: "manual".to_string(),
+                ..SourceSpec::default()
+            },
+            ..RegisterSourceRequest::default()
+        })
+        .expect("register_source");
+
+    for idx in 0..36usize {
+        let mut text = String::new();
+        for line in 0..10usize {
+            text.push_str(&format!(
+                "turn {idx} line {line}: {} end.\n",
+                "x".repeat(480)
+            ));
+        }
+        agent
+            .put_source_document(PutSourceDocumentRequest {
+                source_id: "session-long".to_string(),
+                id: format!("msg-{idx:03}"),
+                role: "assistant".to_string(),
+                content: text,
+                event_at: "2026-12-21T10:00:00Z".to_string(),
+                position: Some(SessionPosition {
+                    session: "sess-1".to_string(),
+                    turn: format!("t-{idx:03}"),
+                    ordinal: (idx + 1) as i32,
+                }),
+                ..PutSourceDocumentRequest::default()
+            })
+            .expect("put backlog doc");
+    }
+
+    let mut tail_content = String::new();
+    for line in 0..24usize {
+        tail_content.push_str(&format!(
+            "tail segment {line}: {} verified.\n",
+            "y".repeat(520)
+        ));
+    }
+    let tail_hash = sha256_hex(&tail_content);
+    agent
+        .put_source_document(PutSourceDocumentRequest {
+            source_id: "session-long".to_string(),
+            id: "msg-tail".to_string(),
+            role: "assistant".to_string(),
+            content: tail_content.clone(),
+            event_at: "2026-12-21T11:00:00Z".to_string(),
+            position: Some(SessionPosition {
+                session: "sess-1".to_string(),
+                turn: "t-tail".to_string(),
+                ordinal: 100,
+            }),
+            ..PutSourceDocumentRequest::default()
+        })
+        .expect("put tail doc");
+
+    agent
+        .request_source_consolidation("session-long", "")
+        .expect("request consolidation");
+
+    let res1 = agent
+        .consolidate(
+            &ctx,
+            ConsolidateRequest {
+                target_source_ids: vec!["session-long".to_string()],
+                managed: Some(Maintenance {
+                    evidence: vec![MaintainWitness {
+                        source: "session-long".to_string(),
+                        document: "msg-tail".to_string(),
+                        hash: tail_hash,
+                        start: 0,
+                        end: tail_content.len() as isize,
+                    }],
+                    changes: vec![MaintainChange {
+                        kind: "event".to_string(),
+                        thread: "new:tail".to_string(),
+                        title: "Tail Session Finding".to_string(),
+                        text: "Verified tail evidence beyond 160k unconsolidated backlog.".to_string(),
+                        evidence: vec![0],
+                        ..MaintainChange::default()
+                    }],
+                }),
+                ..ConsolidateRequest::default()
+            },
+        )
+        .expect("maintain beyond 160k backlog");
+    assert_eq!(res1.folded, 1);
+    assert_eq!(
+        res1.managed_threads.get("new:tail").map(String::as_str),
+        Some("T1")
+    );
+
+    let overlay = agent.overlay().expect("overlay");
+    let (state_after_1, _) = overlay
+        .load_timelines(Scope::default())
+        .expect("load timelines");
+    assert!(
+        state_after_1.pending.is_empty(),
+        "targeted maintain must not bloat state.pending with unrelated backlog records, got {}",
+        state_after_1.pending.len()
+    );
+
+    let mut split_content = String::new();
+    for line in 0..20usize {
+        split_content.push_str(&format!(
+            "split segment {line}: {} detail.\n",
+            "z".repeat(520)
+        ));
+    }
+    let split_hash = sha256_hex(&split_content);
+    let split_doc = agent
+        .put_source_document(PutSourceDocumentRequest {
+            source_id: "session-long".to_string(),
+            id: "msg-split".to_string(),
+            role: "assistant".to_string(),
+            content: split_content.clone(),
+            event_at: "2026-12-21T12:00:00Z".to_string(),
+            position: Some(SessionPosition {
+                session: "sess-1".to_string(),
+                turn: "t-split".to_string(),
+                ordinal: 101,
+            }),
+            ..PutSourceDocumentRequest::default()
+        })
+        .expect("put split doc");
+    assert!(
+        split_doc.records.len() >= 4,
+        "expected multi-chunk doc, got {}",
+        split_doc.records.len()
+    );
+
+    let (mut pre_state, tok) = overlay
+        .load_timelines(Scope::default())
+        .expect("load timelines for half-queued simulation");
+    let (_, heads) = st.heads("", Scope::default()).expect("store heads");
+    let first_chunk_id = split_doc.records[0].id.clone();
+    let first_head = heads
+        .iter()
+        .find(|h| h.id == first_chunk_id)
+        .expect("first chunk head");
+    let snap = st
+        .get(horizon_store::GetRequest {
+            revision: String::new(),
+            ids: Some(vec![first_chunk_id.clone()]),
+        })
+        .expect("get first chunk");
+    let first_val: horizon_store::RecordValue =
+        serde_json::from_str(&snap.records[0]).expect("parse first chunk");
+    let first_start = first_val
+        .data
+        .get("start")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let first_end = first_val
+        .data
+        .get("end")
+        .and_then(|v| v.as_u64())
+        .unwrap() as usize;
+    pre_state.pending.push(horizon_store::PendingRecord {
+        id: first_chunk_id,
+        source_id: "session-long".to_string(),
+        version: first_head.version,
+        checkpoint: *pre_state
+            .source_checkpoints
+            .get("session-long")
+            .unwrap_or(&0),
+        event_at: "2026-12-21T12:00:00Z".to_string(),
+        explicit_event_at: true,
+        text: format!("assistant: {}", first_val.content),
+        span: Some(horizon_store::MessageSpan {
+            position: SessionPosition {
+                session: "sess-1".to_string(),
+                turn: "t-split".to_string(),
+                ordinal: 101,
+            },
+            message: horizon_store::source_document_identity("session-long", "msg-split"),
+            sha256: split_hash.clone(),
+            role: "assistant".to_string(),
+            start: first_start,
+            end: first_end,
+            part: 1,
+            parts: split_doc.records.len(),
+        }),
+        ..horizon_store::PendingRecord::default()
+    });
+    overlay
+        .save_timelines(Scope::default(), &tok, pre_state)
+        .expect("seed half-queued pending");
+
+    agent
+        .request_source_consolidation("session-long", "")
+        .expect("request consolidation 2");
+    let res2 = agent
+        .consolidate(
+            &ctx,
+            ConsolidateRequest {
+                target_source_ids: vec!["session-long".to_string()],
+                managed: Some(Maintenance {
+                    evidence: vec![MaintainWitness {
+                        source: "session-long".to_string(),
+                        document: "msg-split".to_string(),
+                        hash: split_hash,
+                        start: 0,
+                        end: split_content.len() as isize,
+                    }],
+                    changes: vec![MaintainChange {
+                        kind: "event".to_string(),
+                        thread: "T1".to_string(),
+                        title: "Tail Session Finding".to_string(),
+                        text: "Stitched half-queued pending chunk with remaining store chunks."
+                            .to_string(),
+                        evidence: vec![0],
+                        ..MaintainChange::default()
+                    }],
+                }),
+                ..ConsolidateRequest::default()
+            },
+        )
+        .expect("maintain half-queued document");
+    assert_eq!(res2.folded, 1);
+    assert_eq!(res2.managed_threads.get("T1").map(String::as_str), Some("T1"));
+    let (state_after_2, _) = overlay
+        .load_timelines(Scope::default())
+        .expect("load timelines after stitch");
+    assert!(
+        state_after_2.pending.is_empty(),
+        "consumed half-queued chunk must be cleared from pending"
+    );
+
+    agent.close().expect("close");
+}
+
+#[test]
 fn test_evidence_text_units_and_time_order() {
     assert_eq!(evidence_text_units("hello", false), 5);
     assert_eq!(evidence_text_units("hello", true), 7);
