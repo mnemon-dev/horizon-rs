@@ -10,6 +10,8 @@ pub mod provider;
 pub mod resilience;
 pub mod step_hold;
 #[cfg(test)]
+mod phase3_parity_tests;
+#[cfg(test)]
 mod tests;
 
 pub use budget::{

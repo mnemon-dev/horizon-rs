@@ -2,7 +2,8 @@ use crate::choices::{ROLE_CONSOLIDATOR, ROLE_PLANNER};
 use crate::context::CallContext;
 use crate::errors::LlmError;
 use crate::models::{ModelsConfig, Question};
-use crate::provider::{is_loopback_host, ModelConfig, Provider};
+use crate::provider::{encode_go_json, is_loopback_host, parse_go_url, ModelConfig, Provider};
+use crate::resilience::format_go_duration;
 use parking_lot::RwLock;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -60,27 +61,14 @@ pub fn valid_base_url(raw: &str) -> bool {
     {
         return false;
     }
-    let Ok(u) = Url::parse(raw) else {
+    let Some(u) = parse_go_url(raw) else {
         return false;
     };
-    if !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || raw.contains('?')
-        || raw.contains('#')
-        || raw.contains('@')
-    {
-        return false;
-    }
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    if host.is_empty() {
-        return false;
-    }
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-    u.scheme() == "https" || (u.scheme() == "http" && is_loopback_host(clean_host))
+    !u.has_user
+        && u.raw_query.is_empty()
+        && u.fragment.is_empty()
+        && !u.hostname.is_empty()
+        && (u.scheme == "https" || (u.scheme == "http" && is_loopback_host(&u.hostname)))
 }
 
 pub fn fingerprint(key: &str) -> String {
@@ -448,9 +436,10 @@ impl Provider {
         }
 
         match probe_res {
-            Err(timed_out) if timed_out => Err(LlmError::key_check_unavailable(
-                "no answer within the check's 10s",
-            )
+            Err(timed_out) if timed_out => Err(LlmError::key_check_unavailable(format!(
+                "no answer within the check's {}",
+                format_go_duration(KEY_CHECK_TIMEOUT)
+            ))
             .with_key_check(check.via, check.status)),
             Err(_) => {
                 Err(LlmError::key_check_unavailable("no answer")
@@ -490,27 +479,37 @@ impl Provider {
     }
 
     pub(crate) fn check_body(&self) -> Vec<u8> {
-        let body = if self.responses() {
-            serde_json::json!({
-                "model": self.config().model,
-                "input": "ping",
-                "max_output_tokens": 16,
-                "store": false
-            })
-        } else if self.config().kind == "jev" {
-            let mut q = BTreeMap::new();
-            q.insert(
-                "check".to_string(),
+        if self.config().kind == "jev" {
+            #[derive(Serialize)]
+            struct JevCheckBody<'a> {
+                model: &'a str,
+                questions: BTreeMap<&'static str, Question>,
+                state: BTreeMap<&'static str, serde_json::Value>,
+            }
+            let mut questions = BTreeMap::new();
+            questions.insert(
+                "check",
                 Question {
                     question_type: "noul".to_string(),
                     instructions: "Is this request a check of the API key?".to_string(),
                     criteria: BTreeMap::new(),
                 },
             );
+            let body = JevCheckBody {
+                model: &self.config().model,
+                questions,
+                state: BTreeMap::new(),
+            };
+            return encode_go_json(&body, false)
+                .unwrap_or_default()
+                .into_bytes();
+        }
+        let body = if self.responses() {
             serde_json::json!({
                 "model": self.config().model,
-                "state": {},
-                "questions": q
+                "input": "ping",
+                "max_output_tokens": 16,
+                "store": false
             })
         } else {
             serde_json::json!({
@@ -519,7 +518,7 @@ impl Provider {
                 "max_tokens": 1
             })
         };
-        horizon_safety::stringify_json(&body)
+        encode_go_json(&body, false)
             .unwrap_or_default()
             .into_bytes()
     }

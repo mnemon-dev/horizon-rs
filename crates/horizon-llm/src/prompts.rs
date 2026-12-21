@@ -701,24 +701,10 @@ pub fn check_prompt_bytes(id: &str, raw: &[u8]) -> Result<PromptValue, PromptErr
         return Ok(PromptValue::Number(n));
     }
 
-    let raw_utf8 = match std::str::from_utf8(raw) {
-        Ok(s) => s,
-        Err(_) => {
-            // In Go, json.Unmarshal on invalid UTF-8 string content replaces bad bytes with U+FFFD
-            // without error, and then `!utf8.Valid(raw)` catches it! If not even string-shaped,
-            // return "not a string".
-            let trimmed = String::from_utf8_lossy(raw);
-            if trimmed.trim() == "null" || !trimmed.trim().starts_with('"') {
-                return Err(refuse("not a string".to_string()));
-            }
-            return Err(refuse("not valid UTF-8".to_string()));
-        }
-    };
-    if raw_utf8.trim() == "null" {
-        return Err(refuse("not a string".to_string()));
+    let text = unmarshal_go_json_string(raw).map_err(|_| refuse("not a string".to_string()))?;
+    if std::str::from_utf8(raw).is_err() {
+        return Err(refuse("not valid UTF-8".to_string()));
     }
-    let text: String =
-        serde_json::from_str(raw_utf8).map_err(|_| refuse("not a string".to_string()))?;
 
     if text.contains('\0') {
         return Err(refuse("holds a NUL".to_string()));
@@ -897,4 +883,148 @@ pub fn count_word(count: i64) -> String {
     } else {
         count.to_string()
     }
+}
+
+fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn parse_hex4(bytes: &[u8]) -> Result<u16, ()> {
+    if bytes.len() != 4 {
+        return Err(());
+    }
+    let mut val: u16 = 0;
+    for &b in bytes {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return Err(()),
+        };
+        val = (val << 4) | (d as u16);
+    }
+    Ok(val)
+}
+
+/// Byte-level JSON string literal unmarshaler matching Go `encoding/json`:
+/// - Rejects non-string JSON tokens, unclosed quotes, unescaped control chars `< 0x20`,
+///   invalid `\` escapes, and trailing tokens with `Err(())` (`"not a string"`).
+/// - Decodes lone UTF-16 surrogate escapes (`\uD800`..`\uDFFF`) to `U+FFFD` while
+///   combining valid `\uD800..\uDBFF\uDC00..\uDFFF` surrogate pairs.
+/// - Permits raw `>= 0x80` bytes during JSON token scanning (replacing invalid UTF-8
+///   subparts with `U+FFFD`), allowing the caller to check `std::str::from_utf8(raw)`
+///   afterwards in exact Go `CheckPrompt` order.
+fn unmarshal_go_json_string(raw: &[u8]) -> Result<String, ()> {
+    let mut start = 0;
+    while start < raw.len() && is_json_ws(raw[start]) {
+        start += 1;
+    }
+    let mut end = raw.len();
+    while end > start && is_json_ws(raw[end - 1]) {
+        end -= 1;
+    }
+    let trimmed = &raw[start..end];
+    if trimmed.len() < 2 || trimmed[0] != b'"' || trimmed[trimmed.len() - 1] != b'"' {
+        return Err(());
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        let b = inner[i];
+        if b < 0x20 || b == b'"' {
+            return Err(());
+        }
+        if b == b'\\' {
+            i += 1;
+            if i >= inner.len() {
+                return Err(());
+            }
+            match inner[i] {
+                b'"' => {
+                    out.push('"');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 1;
+                }
+                b'b' => {
+                    out.push('\x08');
+                    i += 1;
+                }
+                b'f' => {
+                    out.push('\x0C');
+                    i += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'u' => {
+                    i += 1;
+                    if i + 4 > inner.len() {
+                        return Err(());
+                    }
+                    let r1 = parse_hex4(&inner[i..i + 4])?;
+                    i += 4;
+                    if (0xD800..=0xDBFF).contains(&r1) {
+                        if i + 6 <= inner.len() && inner[i] == b'\\' && inner[i + 1] == b'u' {
+                            let r2 = parse_hex4(&inner[i + 2..i + 6])?;
+                            if (0xDC00..=0xDFFF).contains(&r2) {
+                                let cp = 0x10000
+                                    + (((r1 - 0xD800) as u32) << 10)
+                                    + ((r2 - 0xDC00) as u32);
+                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                i += 6;
+                                continue;
+                            }
+                        }
+                        out.push('\u{FFFD}');
+                    } else if (0xDC00..=0xDFFF).contains(&r1) {
+                        out.push('\u{FFFD}');
+                    } else {
+                        out.push(char::from_u32(r1 as u32).unwrap_or('\u{FFFD}'));
+                    }
+                }
+                _ => return Err(()),
+            }
+        } else if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else {
+            match std::str::from_utf8(&inner[i..]) {
+                Ok(valid) => {
+                    let ch = valid.chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+                Err(e) => {
+                    if e.valid_up_to() > 0 {
+                        let valid =
+                            std::str::from_utf8(&inner[i..i + e.valid_up_to()]).unwrap();
+                        let ch = valid.chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        out.push('\u{FFFD}');
+                        i += e.error_len().unwrap_or(1);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }

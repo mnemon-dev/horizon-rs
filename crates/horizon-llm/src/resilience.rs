@@ -5,15 +5,24 @@ use crate::models::{
     AttemptEvent, OUTCOME_BREAKER_OPEN, OUTCOME_BUDGET, OUTCOME_BULKHEAD_FULL, OUTCOME_FAILED,
     OUTCOME_INVALID, OUTCOME_OK, OUTCOME_REJECTED, OUTCOME_RETRYABLE, OUTCOME_THROTTLED,
 };
-use crate::provider::{is_loopback_host, ModelConfig, Provider};
+use crate::provider::{
+    is_loopback_host, parse_go_url, resolve_env_proxy, ModelConfig, Provider, ProxyCheckFn,
+    TestTransportContext, TransportHookFn,
+};
 use crate::step_hold::StepHold;
-use chrono::DateTime;
+use chrono::NaiveDateTime;
 use horizon_safety::{recovered, sha256_hex_bytes, Usage};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use reqwest::Url;
+use std::any::Any;
+use std::backtrace::Backtrace;
 use std::collections::HashMap;
+use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -148,16 +157,13 @@ pub(crate) fn check_resilience(config: &ModelConfig, hard: Duration) -> Result<(
         return Ok(());
     }
     let valid_test = (config.kind == "jev" || config.kind == "deepseek")
-        && !config.test_endpoint.contains([' ', '\t', '\r', '\n', '?', '#', '@'])
-        && Url::parse(&config.test_endpoint)
-            .ok()
+        && parse_go_url(&config.test_endpoint)
             .map(|u| {
-                u.scheme() == "http"
-                    && u.username().is_empty()
-                    && u.password().is_none()
-                    && u.query().is_none()
-                    && u.fragment().is_none()
-                    && u.host_str().map(is_loopback_host).unwrap_or(false)
+                u.scheme == "http"
+                    && !u.has_user
+                    && u.raw_query.is_empty()
+                    && u.fragment.is_empty()
+                    && is_loopback_host(&u.hostname)
             })
             .unwrap_or(false);
     if !valid_test {
@@ -235,6 +241,119 @@ pub(crate) fn class_policies(config: &ModelConfig, hard: Duration) -> [ClassPoli
     policies
 }
 
+pub(crate) fn format_go_duration(d: Duration) -> String {
+    let total_ns = d.as_nanos();
+    if total_ns == 0 {
+        return "0s".to_string();
+    }
+    if total_ns < 1_000 {
+        return format!("{total_ns}ns");
+    }
+    if total_ns < 1_000_000 {
+        let whole = total_ns / 1_000;
+        let rem = total_ns % 1_000;
+        if rem == 0 {
+            return format!("{whole}µs");
+        }
+        let frac = format!("{rem:03}").trim_end_matches('0').to_string();
+        return format!("{whole}.{frac}µs");
+    }
+    if total_ns < 1_000_000_000 {
+        let whole = total_ns / 1_000_000;
+        let rem = total_ns % 1_000_000;
+        if rem == 0 {
+            return format!("{whole}ms");
+        }
+        let frac = format!("{rem:06}").trim_end_matches('0').to_string();
+        return format!("{whole}.{frac}ms");
+    }
+    let total_secs = d.as_secs();
+    let frac_ns = d.subsec_nanos();
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    let mut out = String::new();
+    if h > 0 {
+        out.push_str(&format!("{h}h{m}m"));
+    } else if m > 0 {
+        out.push_str(&format!("{m}m"));
+    }
+    if frac_ns == 0 {
+        out.push_str(&format!("{s}s"));
+    } else {
+        let frac = format!("{frac_ns:09}").trim_end_matches('0').to_string();
+        out.push_str(&format!("{s}.{frac}s"));
+    }
+    out
+}
+
+fn parse_http_date_ms(s: &str) -> Option<i64> {
+    const SHORT_DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const LONG_DAYS: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+
+    // 1. IMF-fixdate / RFC 1123: "Mon, 02 Jan 2006 15:04:05 GMT"
+    if let Some((day_name, rest)) = s.split_once(", ") {
+        if SHORT_DAYS.contains(&day_name) {
+            if let Some(mid) = rest.strip_suffix(" GMT") {
+                if mid.len() == 20
+                    && mid.as_bytes()[0].is_ascii_digit()
+                    && mid.as_bytes()[1].is_ascii_digit()
+                {
+                    if let Ok(dt) = NaiveDateTime::parse_from_str(mid, "%d %b %Y %H:%M:%S") {
+                        return Some(dt.and_utc().timestamp_millis());
+                    }
+                }
+            }
+        }
+        // 2. RFC 850: "Monday, 02-Jan-06 15:04:05 GMT" (or " UTC")
+        if LONG_DAYS.contains(&day_name) {
+            let mid_opt = rest
+                .strip_suffix(" GMT")
+                .or_else(|| rest.strip_suffix(" UTC"));
+            if let Some(mid) = mid_opt {
+                if mid.len() == 18
+                    && mid.as_bytes()[0].is_ascii_digit()
+                    && mid.as_bytes()[1].is_ascii_digit()
+                {
+                    if let Ok(dt) = NaiveDateTime::parse_from_str(mid, "%d-%b-%y %H:%M:%S") {
+                        return Some(dt.and_utc().timestamp_millis());
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. ANSIC: "Mon Jan _2 15:04:05 2006" (exact 24 ASCII bytes)
+    if s.len() == 24 && s.is_ascii() {
+        let b = s.as_bytes();
+        let wday = &s[0..3];
+        if SHORT_DAYS.contains(&wday) && b[3] == b' ' && b[7] == b' ' && b[10] == b' ' {
+            let month = &s[4..7];
+            let day_str = &s[8..10];
+            let valid_day = (b[8] == b' ' && b[9].is_ascii_digit() && b[9] != b'0')
+                || (b[8].is_ascii_digit() && b[9].is_ascii_digit());
+            if valid_day {
+                let day_num: u32 = day_str.trim().parse().ok()?;
+                let tail = &s[11..24]; // "15:04:05 2006"
+                let normalized = format!("{month} {day_num:02} {tail}");
+                if let Ok(dt) = NaiveDateTime::parse_from_str(&normalized, "%b %d %H:%M:%S %Y") {
+                    return Some(dt.and_utc().timestamp_millis());
+                }
+            }
+        }
+    }
+
+    None
+}
+
 pub(crate) fn parse_retry_after(header: &str, now_unix_ms: i64) -> Duration {
     let trimmed = header.trim();
     if trimmed.is_empty() {
@@ -244,9 +363,7 @@ pub(crate) fn parse_retry_after(header: &str, now_unix_ms: i64) -> Duration {
         let clamped = seconds.clamp(0, 86_400) as u64;
         return Duration::from_secs(clamped);
     }
-    // Parse RFC 2822 / RFC 1123 HTTP-date
-    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
-        let target_ms = dt.timestamp_millis();
+    if let Some(target_ms) = parse_http_date_ms(trimmed) {
         if target_ms > now_unix_ms {
             return Duration::from_millis((target_ms - now_unix_ms) as u64);
         }
@@ -298,6 +415,7 @@ enum BreakerPhase {
 /// Count-based circuit breaker matching `failsafe-go`'s consecutive failure/success breaker.
 pub(crate) struct Breaker {
     phase: Mutex<BreakerPhase>,
+    delay: Duration,
     trips: AtomicI64,
 }
 
@@ -307,8 +425,34 @@ impl Breaker {
             phase: Mutex::new(BreakerPhase::Closed {
                 consecutive_failures: 0,
             }),
+            delay: BREAKER_DELAY,
             trips: AtomicI64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_delay_for_test(delay: Duration) -> Self {
+        Self {
+            phase: Mutex::new(BreakerPhase::Closed {
+                consecutive_failures: 0,
+            }),
+            delay,
+            trips: AtomicI64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn open_for_test(&self) {
+        *self.phase.lock() = BreakerPhase::Open {
+            until: Instant::now() + self.delay,
+        };
+    }
+
+    #[cfg(test)]
+    pub fn close_for_test(&self) {
+        *self.phase.lock() = BreakerPhase::Closed {
+            consecutive_failures: 0,
+        };
     }
 
     pub fn open(&self) -> bool {
@@ -378,7 +522,7 @@ impl Breaker {
                     *consecutive_failures += 1;
                     if *consecutive_failures >= BREAKER_CONSECUTIVE {
                         *g = BreakerPhase::Open {
-                            until: Instant::now() + BREAKER_DELAY,
+                            until: Instant::now() + self.delay,
                         };
                         self.trips.fetch_add(1, Ordering::SeqCst);
                     }
@@ -393,7 +537,7 @@ impl Breaker {
                 *in_flight = in_flight.saturating_sub(1);
                 if failed {
                     *g = BreakerPhase::Open {
-                        until: Instant::now() + BREAKER_DELAY,
+                        until: Instant::now() + self.delay,
                     };
                     self.trips.fetch_add(1, Ordering::SeqCst);
                 } else {
@@ -436,7 +580,10 @@ impl RetryBudget {
     }
 
     pub fn called(&self) {
-        let sec = Self::now_sec();
+        self.called_at(Self::now_sec());
+    }
+
+    pub fn called_at(&self, sec: i64) {
         let mut slots = self.slots.lock();
         let idx = (sec.rem_euclid(RETRY_WINDOW as i64)) as usize;
         if slots[idx].second != sec {
@@ -450,7 +597,10 @@ impl RetryBudget {
     }
 
     pub fn allow(&self) -> bool {
-        let sec = Self::now_sec();
+        self.allow_at(Self::now_sec())
+    }
+
+    pub fn allow_at(&self, sec: i64) -> bool {
         let mut slots = self.slots.lock();
         let idx = (sec.rem_euclid(RETRY_WINDOW as i64)) as usize;
         if slots[idx].second != sec {
@@ -463,7 +613,7 @@ impl RetryBudget {
         let mut calls = 0usize;
         let mut retries = 0usize;
         for s in slots.iter() {
-            if sec - s.second < (RETRY_WINDOW as i64) {
+            if s.second > 0 && sec >= s.second && sec - s.second < (RETRY_WINDOW as i64) {
                 calls += s.calls;
                 retries += s.retries;
             }
@@ -721,7 +871,7 @@ where
 {
     let policy = p.policies.read()[ctx.call_class().index()].clone();
     let no_unknown_retry = ctx.step_hold().is_some()
-        || p.budget
+        || p.budget()
             .as_ref()
             .map(|b| b.reserve_unknown_usage())
             .unwrap_or(false);
@@ -740,9 +890,11 @@ where
     let mut policies_err: Option<LlmError> = None;
 
     for exec_idx in 0..max_total {
-        if let Some(err) = ctx.err() {
-            policies_err = Some(err);
-            break;
+        if exec_idx > 0 {
+            if let Some(err) = ctx.err() {
+                policies_err = Some(err);
+                break;
+            }
         }
         if exec_idx > 0 && !p.retries.allow() {
             let prev = last
@@ -1036,10 +1188,11 @@ where
     }
 
     if !p.breaker.permit() {
+        let cur_budget = p.budget();
         let mut cause = LlmError::breaker_open();
         if !hold_id.is_empty() {
             cause = release_budget_hold(
-                p.budget.as_deref(),
+                cur_budget.as_deref(),
                 step_hold_opt.as_deref(),
                 &hold_id,
                 cause,
@@ -1068,60 +1221,150 @@ where
     let cred = credential.to_string();
     let kind = p.config.kind.clone();
     let idle = policy.body_idle;
-    let budget = p.budget.clone();
+    let budget_slot = Arc::clone(&p.budget);
+    let proxy_override = p.proxy_override.read().clone();
+    let transport_hook = p.transport_hook.read().clone();
     let tracker = Arc::clone(&p.tracker);
     let forbid_unknown = no_unknown_retry || step_hold_opt.is_some();
 
     let parser_spec = p.parser_spec();
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<FlightResult<T>>(1);
     let flight_cut = cut_handle.clone();
-    let flight_budget = budget.clone();
     let flight_step_hold = step_hold_opt.clone();
     let flight_hold_id = hold_id.clone();
     let flight_kind = kind.clone();
 
     llm_runtime().spawn(async move {
-        let outcome = run_http_exchange(
-            client,
-            conn_sem,
-            target,
-            body_vec,
-            key_env,
-            cred,
-            idle,
-            flight_ctx.clone(),
-            flight_cut.clone(),
-        )
-        .await;
+        let mut cleanup = FlightCleanupGuard {
+            tracker: Arc::clone(&tracker),
+            track_id,
+            cut: flight_cut.clone(),
+            permit: Some(permit),
+            done_tx: Some(done_tx),
+        };
 
-        let settled_outcome = finalize_raw_exchange(
-            outcome,
-            &flight_kind,
-            &flight_hold_id,
-            flight_budget.as_deref(),
-            flight_step_hold.as_deref(),
-            estimate,
-            forbid_unknown,
-            &flight_ctx,
-            &tracker,
-        );
+        let resolved = Arc::new(Mutex::new((false, Usage::default())));
+        let resolved_inner = Arc::clone(&resolved);
+        let budget_slot_inner = Arc::clone(&budget_slot);
+        let step_hold_inner = flight_step_hold.clone();
+        let hold_id_inner = flight_hold_id.clone();
+        let kind_inner = flight_kind.clone();
+        let tracker_inner = Arc::clone(&tracker);
+        let cut_inner = flight_cut.clone();
 
-        let metered_res = meter_completed_exchange(
-            settled_outcome,
-            &flight_kind,
-            &flight_hold_id,
-            flight_budget.as_deref(),
-            flight_step_hold.as_deref(),
-            estimate,
-            forbid_unknown,
-            &parser_spec,
-            parse,
-        );
+        let inner_fut = async move {
+            let (outcome, on_close) = run_http_exchange(
+                client,
+                conn_sem,
+                target,
+                body_vec,
+                key_env,
+                cred,
+                idle,
+                flight_ctx.clone(),
+                cut_inner,
+                proxy_override,
+                transport_hook,
+                Arc::clone(&budget_slot_inner),
+            )
+            .await;
 
-        tracker.untrack(track_id);
-        drop(permit);
-        tracker.finish();
-        let _ = done_tx.send(metered_res);
+            let cur_budget = budget_slot_inner.read().clone();
+            let settled_outcome = finalize_raw_exchange(
+                outcome,
+                &kind_inner,
+                &hold_id_inner,
+                cur_budget.as_deref(),
+                step_hold_inner.as_deref(),
+                estimate,
+                forbid_unknown,
+                &flight_ctx,
+                &resolved_inner,
+            );
+
+            let metered = meter_completed_exchange(
+                settled_outcome,
+                &kind_inner,
+                &hold_id_inner,
+                cur_budget.as_deref(),
+                step_hold_inner.as_deref(),
+                estimate,
+                forbid_unknown,
+                &parser_spec,
+                parse,
+                &resolved_inner,
+            );
+
+            if let Some(close_fn) = on_close {
+                close_fn();
+            }
+            metered
+        };
+
+        let mut final_res = match CatchUnwindFuture(inner_fut).await {
+            Ok(res) => res,
+            Err(payload) => {
+                let panic_msg = format_panic_payload(payload);
+                let mut err = LlmError::plain(format!("model request failed: {panic_msg}"));
+                let (mut is_resolved, mut usage_so_far) = *resolved.lock();
+                if !is_resolved {
+                    let settle_attempt = recovered(|| {
+                        let cur_budget = budget_slot.read().clone();
+                        let (u, e) = settle_estimate_usage(
+                            &flight_kind,
+                            &flight_hold_id,
+                            cur_budget.as_deref(),
+                            flight_step_hold.as_deref(),
+                            estimate,
+                            forbid_unknown,
+                            err.clone(),
+                            &mut is_resolved,
+                        );
+                        usage_so_far = u;
+                        err = e;
+                        Ok(())
+                    });
+                    *resolved.lock() = (is_resolved, usage_so_far);
+                    if settle_attempt.is_err() {
+                        err = err.wrap(format!("{err}; any reservation remains held"));
+                    }
+                }
+                let has_usage = is_resolved
+                    && (usage_so_far.input_tokens > 0
+                        || usage_so_far.output_tokens > 0
+                        || usage_so_far.usd > 0.0
+                        || usage_so_far.cny > 0.0);
+                FlightResult {
+                    err: Some(err),
+                    usage: if has_usage {
+                        usage_so_far
+                    } else {
+                        Usage::default()
+                    },
+                    settled: has_usage && !flight_hold_id.is_empty(),
+                    ..FlightResult::default()
+                }
+            }
+        };
+
+        let (is_resolved, _) = *resolved.lock();
+        if final_res
+            .err
+            .as_ref()
+            .map(|e| e.is_provider_closed())
+            .unwrap_or(false)
+        {
+            tracker_inner.cut_by_close.fetch_add(1, Ordering::SeqCst);
+            if !flight_hold_id.is_empty() && !is_resolved {
+                tracker_inner.held_by_close.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        // Clear raw bytes on any error
+        if final_res.err.is_some() {
+            final_res.raw.clear();
+        }
+
+        cleanup.complete(final_res);
     });
 
     // Wait on caller's attempt context + attemptTimeout
@@ -1137,8 +1380,8 @@ where
             err: Some(LlmError::new(
                 crate::errors::FLAG_MODEL_UNAVAILABLE | crate::errors::FLAG_ATTEMPT_TIMEOUT,
                 format!(
-                    "model unavailable: attempt timed out after {}s; its request runs on",
-                    timeout_dur.as_secs_f64()
+                    "model unavailable: attempt timed out after {}; its request runs on",
+                    format_go_duration(timeout_dur)
                 ),
             )),
             retry: true,
@@ -1163,9 +1406,73 @@ fn reserve_for_attempt(
     if p.config.kind == "local" {
         return Ok(String::new());
     }
-    match &p.budget {
+    match p.budget() {
         Some(b) => b.reserve_within(ctx, &p.config.kind, hash, amount, share, estimate),
         None => Ok(String::new()),
+    }
+}
+
+struct CatchUnwindFuture<F>(F);
+
+impl<F: Future> Future for CatchUnwindFuture<F> {
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
+        match catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+fn format_panic_payload(payload: Box<dyn Any + Send>) -> String {
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    };
+    let bt = Backtrace::force_capture();
+    format!("panic: {msg}\n{bt}")
+}
+
+struct FlightCleanupGuard<T: MeteredReply> {
+    tracker: Arc<FlightTracker>,
+    track_id: Option<u64>,
+    cut: CancelHandle,
+    permit: Option<OwnedSemaphorePermit>,
+    done_tx: Option<std::sync::mpsc::SyncSender<FlightResult<T>>>,
+}
+
+impl<T: MeteredReply> FlightCleanupGuard<T> {
+    fn complete(&mut self, res: FlightResult<T>) {
+        self.tracker.untrack(self.track_id.take());
+        self.cut.cancel_with_cause(LlmError::canceled());
+        drop(self.permit.take());
+        self.tracker.finish();
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(res);
+        }
+    }
+}
+
+impl<T: MeteredReply> Drop for FlightCleanupGuard<T> {
+    fn drop(&mut self) {
+        if self.done_tx.is_some() {
+            self.tracker.untrack(self.track_id.take());
+            self.cut.cancel_with_cause(LlmError::canceled());
+            drop(self.permit.take());
+            self.tracker.finish();
+            if let Some(tx) = self.done_tx.take() {
+                let _ = tx.send(FlightResult {
+                    err: Some(LlmError::plain("model request failed: flight aborted")),
+                    ..FlightResult::default()
+                });
+            }
+        }
     }
 }
 
@@ -1209,6 +1516,7 @@ fn acquire_bulkhead(
 }
 
 enum RawHttpResult {
+    UnsentProxyErr,
     TransportErr { err: reqwest::Error, sent: bool },
     CutBeforeSend { cause: LlmError },
     CutAfterSend { cause: LlmError },
@@ -1249,19 +1557,67 @@ async fn run_http_exchange(
     idle: Duration,
     flight_ctx: CallContext,
     flight_cut: CancelHandle,
-) -> RawHttpResult {
+    proxy_override: Option<ProxyCheckFn>,
+    transport_hook: Option<TransportHookFn>,
+    budget_slot: Arc<RwLock<Option<Arc<Budget>>>>,
+) -> (RawHttpResult, Option<Box<dyn FnOnce() + Send>>) {
     if let Some(cause) = flight_ctx.cause() {
-        return RawHttpResult::CutBeforeSend { cause };
+        return (RawHttpResult::CutBeforeSend { cause }, None);
+    }
+
+    if let Some(hook) = transport_hook {
+        let tctx = TestTransportContext { budget_slot };
+        return match hook(&tctx, &body) {
+            Ok(rep) => {
+                let status = rep.status;
+                if !(200..=299).contains(&status) {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64;
+                    let retry_after = rep
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("Retry-After"))
+                        .map(|(_, v)| parse_retry_after(v, now_ms))
+                        .unwrap_or(Duration::ZERO);
+                    (
+                        RawHttpResult::Non2xx {
+                            status,
+                            retry_after,
+                        },
+                        rep.on_close,
+                    )
+                } else if status != 200 {
+                    (RawHttpResult::Non200Ok { status }, rep.on_close)
+                } else if rep.body.len() > MAX_REPLY_BYTES {
+                    (RawHttpResult::OversizedBody, rep.on_close)
+                } else {
+                    (RawHttpResult::Ok200 { raw: rep.body }, rep.on_close)
+                }
+            }
+            Err(_) => (RawHttpResult::UnsentProxyErr, None),
+        };
+    }
+
+    if let Some(proxy_fn) = proxy_override {
+        if proxy_fn(&target).is_err() {
+            return (RawHttpResult::UnsentProxyErr, None);
+        }
+    } else if let Ok(parsed_target) = Url::parse(&target) {
+        if resolve_env_proxy(&parsed_target).is_err() {
+            return (RawHttpResult::UnsentProxyErr, None);
+        }
     }
 
     let _conn_permit = tokio::select! {
         cause = flight_ctx.done() => {
-            return RawHttpResult::CutBeforeSend { cause };
+            return (RawHttpResult::CutBeforeSend { cause }, None);
         }
         perm = conn_sem.acquire_owned() => {
             match perm {
                 Ok(p) => p,
-                Err(_) => return RawHttpResult::CutBeforeSend { cause: LlmError::provider_closed() },
+                Err(_) => return (RawHttpResult::CutBeforeSend { cause: LlmError::provider_closed() }, None),
             }
         }
     };
@@ -1276,7 +1632,7 @@ async fn run_http_exchange(
 
     let send_res = tokio::select! {
         cause = flight_ctx.done() => {
-            return RawHttpResult::CutAfterSend { cause };
+            return (RawHttpResult::CutAfterSend { cause }, None);
         }
         res = req.send() => res,
     };
@@ -1288,13 +1644,13 @@ async fn run_http_exchange(
             if let Some(cause) = flight_ctx.cause() {
                 if !cause.is_body_idle() {
                     return if sent {
-                        RawHttpResult::CutAfterSend { cause }
+                        (RawHttpResult::CutAfterSend { cause }, None)
                     } else {
-                        RawHttpResult::CutBeforeSend { cause }
+                        (RawHttpResult::CutBeforeSend { cause }, None)
                     };
                 }
             }
-            return RawHttpResult::TransportErr { err, sent };
+            return (RawHttpResult::TransportErr { err, sent }, None);
         }
     };
 
@@ -1310,14 +1666,17 @@ async fn run_http_exchange(
             .and_then(|v| v.to_str().ok())
             .map(|s| parse_retry_after(s, now_ms))
             .unwrap_or(Duration::ZERO);
-        return RawHttpResult::Non2xx {
-            status,
-            retry_after,
-        };
+        return (
+            RawHttpResult::Non2xx {
+                status,
+                retry_after,
+            },
+            None,
+        );
     }
 
     if status != 200 {
-        return RawHttpResult::Non200Ok { status };
+        return (RawHttpResult::Non200Ok { status }, None);
     }
 
     let mut raw = Vec::new();
@@ -1326,24 +1685,24 @@ async fn run_http_exchange(
             tokio::select! {
                 cause = flight_ctx.done() => {
                     if cause.is_body_idle() {
-                        return RawHttpResult::BodyReadErr { err: None };
+                        return (RawHttpResult::BodyReadErr { err: None }, None);
                     }
-                    return RawHttpResult::CutAfterSend { cause };
+                    return (RawHttpResult::CutAfterSend { cause }, None);
                 }
                 timed = tokio::time::timeout(idle, resp.chunk()) => {
                     match timed {
                         Ok(c) => c,
                         Err(_) => {
-                            let idle_err = LlmError::body_idle(&format!("{}s", idle.as_secs()));
+                            let idle_err = LlmError::body_idle(&format_go_duration(idle));
                             flight_cut.cancel_with_cause(idle_err);
-                            return RawHttpResult::BodyReadErr { err: None };
+                            return (RawHttpResult::BodyReadErr { err: None }, None);
                         }
                     }
                 }
             }
         } else {
             tokio::select! {
-                cause = flight_ctx.done() => return RawHttpResult::CutAfterSend { cause },
+                cause = flight_ctx.done() => return (RawHttpResult::CutAfterSend { cause }, None),
                 c = resp.chunk() => c,
             }
         };
@@ -1352,22 +1711,22 @@ async fn run_http_exchange(
             Ok(Some(bytes)) => {
                 raw.extend_from_slice(&bytes);
                 if raw.len() > MAX_REPLY_BYTES {
-                    return RawHttpResult::OversizedBody;
+                    return (RawHttpResult::OversizedBody, None);
                 }
             }
             Ok(None) => break,
             Err(err) => {
                 if let Some(cause) = flight_ctx.cause() {
                     if !cause.is_body_idle() {
-                        return RawHttpResult::CutAfterSend { cause };
+                        return (RawHttpResult::CutAfterSend { cause }, None);
                     }
                 }
-                return RawHttpResult::BodyReadErr { err: Some(err) };
+                return (RawHttpResult::BodyReadErr { err: Some(err) }, None);
             }
         }
     }
 
-    RawHttpResult::Ok200 { raw }
+    (RawHttpResult::Ok200 { raw }, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1380,15 +1739,27 @@ fn finalize_raw_exchange(
     estimate: Usage,
     forbid_unknown: bool,
     flight_ctx: &CallContext,
-    tracker: &FlightTracker,
+    resolved_state: &Mutex<(bool, Usage)>,
 ) -> RawExchangeOutcome {
     let mut resolved = false;
+    let mut settled_usage = Usage::default();
     let ex = match outcome {
         RawHttpResult::Ok200 { raw } => {
-            // NOTE: if caller abandoned waiting, `meter_completed_exchange` won't run on caller thread!
-            //Wait — what if an abandoned request receives HTTP 200?!
-            //Let's handle abandoned HTTP 200 settlement safely right below if receiver is dropped, OR extract envelope usage right here if needed!
             return RawExchangeOutcome::ReadyForParse { raw };
+        }
+        RawHttpResult::UnsentProxyErr => {
+            let base = LlmError::model_unavailable("endpoint unreachable");
+            let rel_err = release_budget_hold_flag(budget, step_hold, hold_id, base, &mut resolved);
+            RawExchangeOutcome::Finalized {
+                status: 0,
+                err: rel_err,
+                usage: Usage::default(),
+                settled: false,
+                retry: true,
+                failed: true,
+                invalid: false,
+                unknown_usage: false,
+            }
         }
         RawHttpResult::Non2xx {
             status,
@@ -1423,6 +1794,7 @@ fn finalize_raw_exchange(
                 base,
                 &mut resolved,
             );
+            settled_usage = usage;
             RawExchangeOutcome::Finalized {
                 status,
                 err,
@@ -1446,6 +1818,7 @@ fn finalize_raw_exchange(
                 base,
                 &mut resolved,
             );
+            settled_usage = usage;
             RawExchangeOutcome::Finalized {
                 status: 200,
                 err,
@@ -1486,6 +1859,7 @@ fn finalize_raw_exchange(
                 wrapped,
                 &mut resolved,
             );
+            settled_usage = usage;
             RawExchangeOutcome::Finalized {
                 status: 0,
                 err,
@@ -1520,6 +1894,7 @@ fn finalize_raw_exchange(
                 base,
                 &mut resolved,
             );
+            settled_usage = usage;
             RawExchangeOutcome::Finalized {
                 status: 200,
                 err: settled_err,
@@ -1562,6 +1937,7 @@ fn finalize_raw_exchange(
                     base,
                     &mut resolved,
                 );
+                settled_usage = usage;
                 RawExchangeOutcome::Finalized {
                     status: 0,
                     err: settled_err,
@@ -1576,14 +1952,7 @@ fn finalize_raw_exchange(
         }
     };
 
-    if let RawExchangeOutcome::Finalized { err, .. } = &ex {
-        if err.is_provider_closed() {
-            tracker.cut_by_close.fetch_add(1, Ordering::SeqCst);
-            if !hold_id.is_empty() && !resolved {
-                tracker.held_by_close.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
+    *resolved_state.lock() = (resolved, settled_usage);
     ex
 }
 
@@ -1669,6 +2038,7 @@ fn meter_completed_exchange<T>(
     forbid_unknown: bool,
     spec: &ReplyParserSpec,
     parse: fn(&ReplyParserSpec, &[u8]) -> Result<T, (T, LlmError)>,
+    resolved_state: &Mutex<(bool, Usage)>,
 ) -> FlightResult<T>
 where
     T: MeteredReply,
@@ -1702,19 +2072,35 @@ where
                 Ok(())
             }) {
                 let mut resolved = false;
-                let (_, settled_err) = settle_estimate_usage(
-                    kind,
-                    hold_id,
-                    budget,
-                    step_hold,
-                    estimate,
-                    forbid_unknown,
-                    LlmError::plain(format!("model request failed: {panic_err}")),
-                    &mut resolved,
-                );
+                let mut base_err = LlmError::plain(format!("model request failed: {panic_err}"));
+                let mut settled_usage = Usage::default();
+                let settle_attempt = recovered(|| {
+                    let (u, e) = settle_estimate_usage(
+                        kind,
+                        hold_id,
+                        budget,
+                        step_hold,
+                        estimate,
+                        forbid_unknown,
+                        base_err.clone(),
+                        &mut resolved,
+                    );
+                    settled_usage = u;
+                    base_err = e;
+                    Ok(())
+                });
+                if settle_attempt.is_err() {
+                    base_err = base_err.wrap(format!("{base_err}; any reservation remains held"));
+                }
+                *resolved_state.lock() = (resolved, settled_usage);
                 return FlightResult {
-                    err: Some(settled_err),
-                    settled: resolved,
+                    err: Some(base_err),
+                    usage: if resolved {
+                        settled_usage
+                    } else {
+                        Usage::default()
+                    },
+                    settled: resolved && !hold_id.is_empty(),
                     ..FlightResult::default()
                 };
             }
@@ -1731,11 +2117,14 @@ where
                 } else if let Some(b) = budget {
                     b.settle(&CallContext::background(), hold_id, usage)
                 } else {
-                    Ok(())
+                    panic!("budget missing for held reservation");
                 };
 
                 match settle_res {
                     Ok(()) => {
+                        if !hold_id.is_empty() {
+                            *resolved_state.lock() = (true, usage);
+                        }
                         if let Some(sh) = step_hold {
                             sh.record_settled(usage.usd + usage.cny);
                         }
@@ -1815,6 +2204,7 @@ where
                 base_err,
                 &mut resolved,
             );
+            *resolved_state.lock() = (resolved, settled_usage);
             FlightResult {
                 reply,
                 raw: Vec::new(),
@@ -1886,7 +2276,7 @@ fn settle_estimate_usage(
         return (Usage::default(), cause);
     }
     let Some(b) = budget else {
-        return (Usage::default(), cause);
+        panic!("budget missing for held reservation");
     };
 
     let mut settlement = estimate;

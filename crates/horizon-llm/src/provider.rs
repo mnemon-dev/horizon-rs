@@ -126,8 +126,415 @@ fn valid_price(price: f64) -> bool {
 }
 
 pub(crate) fn is_loopback_host(host: &str) -> bool {
-    let clean = host.trim_start_matches('[').trim_end_matches(']');
-    clean == "127.0.0.1" || clean == "localhost" || clean == "::1"
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedGoUrl {
+    pub scheme: String,
+    pub has_user: bool,
+    pub host: String,
+    pub hostname: String,
+    pub path: String,
+    pub raw_query: String,
+    pub fragment: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoUrlMode {
+    PathOrFrag,
+    Host,
+    Zone,
+    UserPassword,
+}
+
+fn should_escape_go_host(c: u8) -> bool {
+    !matches!(
+        c,
+        b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'!'
+            | b'$'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b':'
+            | b'['
+            | b']'
+            | b'<'
+            | b'>'
+            | b'"'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+    )
+}
+
+fn unescape_pct(s: &str, mode: GoUrlMode) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let h1 = (bytes[i + 1] as char).to_digit(16)?;
+            let h2 = (bytes[i + 2] as char).to_digit(16)?;
+            if mode == GoUrlMode::Host && h1 < 8 && &s[i..i + 3] != "%25" {
+                return None;
+            }
+            let v = ((h1 << 4) | h2) as u8;
+            if mode == GoUrlMode::Zone
+                && &s[i..i + 3] != "%25"
+                && v != b' '
+                && should_escape_go_host(v)
+            {
+                return None;
+            }
+            out.push(v);
+            i += 3;
+        } else {
+            if matches!(mode, GoUrlMode::Host | GoUrlMode::Zone)
+                && b < 0x80
+                && should_escape_go_host(b)
+            {
+                return None;
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn valid_go_userinfo(s: &str) -> bool {
+    s.chars().all(|r| {
+        matches!(
+            r,
+            'A'..='Z'
+                | 'a'..='z'
+                | '0'..='9'
+                | '-'
+                | '.'
+                | '_'
+                | ':'
+                | '~'
+                | '!'
+                | '$'
+                | '&'
+                | '\''
+                | '('
+                | ')'
+                | '*'
+                | '+'
+                | ','
+                | ';'
+                | '='
+                | '%'
+                | '@'
+        )
+    })
+}
+
+fn parse_go_host(host_raw: &str) -> Option<String> {
+    if host_raw.starts_with('[') {
+        let close_b = host_raw.rfind(']')?;
+        let colon_port = &host_raw[close_b + 1..];
+        if !valid_optional_port(colon_port) {
+            return None;
+        }
+        if let Some(zone) = host_raw[..close_b].find("%25") {
+            let host1 = unescape_pct(&host_raw[..zone], GoUrlMode::Host)?;
+            let host2 = unescape_pct(&host_raw[zone..close_b], GoUrlMode::Zone)?;
+            let host3 = unescape_pct(&host_raw[close_b..], GoUrlMode::Host)?;
+            return Some(format!("{host1}{host2}{host3}"));
+        }
+    } else if let Some(colon) = host_raw.rfind(':') {
+        if !valid_optional_port(&host_raw[colon..]) {
+            return None;
+        }
+    }
+    unescape_pct(host_raw, GoUrlMode::Host)
+}
+
+fn split_go_host_port(host_port: &str) -> String {
+    let mut host = host_port;
+    if let Some(colon) = host.rfind(':') {
+        if valid_optional_port(&host[colon..]) {
+            host = &host[..colon];
+        }
+    }
+    if host.starts_with('[') && host.ends_with(']') && host.len() >= 2 {
+        host = &host[1..host.len() - 1];
+    }
+    host.to_string()
+}
+
+fn valid_optional_port(port: &str) -> bool {
+    if port.is_empty() {
+        return true;
+    }
+    if !port.starts_with(':') {
+        return false;
+    }
+    port[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Strict RFC 3986 / Go `net/url.Parse`-compatible URL parser.
+pub(crate) fn parse_go_url(raw: &str) -> Option<ParsedGoUrl> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    let (before_frag, fragment) = match raw.find('#') {
+        Some(idx) => {
+            let frag_raw = &raw[idx + 1..];
+            let unescaped = unescape_pct(frag_raw, GoUrlMode::PathOrFrag)?;
+            (&raw[..idx], unescaped)
+        }
+        None => (raw, String::new()),
+    };
+    if before_frag.is_empty() {
+        return Some(ParsedGoUrl {
+            scheme: String::new(),
+            has_user: false,
+            host: String::new(),
+            hostname: String::new(),
+            path: String::new(),
+            raw_query: String::new(),
+            fragment,
+        });
+    }
+    if before_frag.starts_with(':') {
+        return None;
+    }
+
+    let mut scheme = String::new();
+    let mut rest = before_frag;
+    let bf_bytes = before_frag.as_bytes();
+    for (i, &b) in bf_bytes.iter().enumerate() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' => {}
+            b'0'..=b'9' | b'+' | b'-' | b'.' => {
+                if i == 0 {
+                    break;
+                }
+            }
+            b':' => {
+                scheme = before_frag[..i].to_ascii_lowercase();
+                rest = &before_frag[i + 1..];
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    let (hier, raw_query) = if rest == "?" {
+        ("", String::new())
+    } else if let Some(q_idx) = rest.find('?') {
+        (&rest[..q_idx], rest[q_idx + 1..].to_string())
+    } else {
+        (rest, String::new())
+    };
+
+    if !scheme.is_empty() && !hier.starts_with('/') {
+        return Some(ParsedGoUrl {
+            scheme,
+            has_user: false,
+            host: String::new(),
+            hostname: String::new(),
+            path: String::new(),
+            raw_query,
+            fragment,
+        });
+    }
+
+    if scheme.is_empty() && hier.starts_with("///") {
+        return None;
+    }
+
+    if let Some(after_slashes) = hier.strip_prefix("//") {
+        let (authority, path_raw) = match after_slashes.find('/') {
+            Some(p_idx) => (&after_slashes[..p_idx], &after_slashes[p_idx..]),
+            None => (after_slashes, ""),
+        };
+
+        let (has_user, host) = match authority.rfind('@') {
+            Some(at_idx) => {
+                let host = parse_go_host(&authority[at_idx + 1..])?;
+                let user_raw = &authority[..at_idx];
+                if !valid_go_userinfo(user_raw) {
+                    return None;
+                }
+                if let Some((u_part, p_part)) = user_raw.split_once(':') {
+                    unescape_pct(u_part, GoUrlMode::UserPassword)?;
+                    unescape_pct(p_part, GoUrlMode::UserPassword)?;
+                } else {
+                    unescape_pct(user_raw, GoUrlMode::UserPassword)?;
+                }
+                (true, host)
+            }
+            None => (false, parse_go_host(authority)?),
+        };
+        let hostname = split_go_host_port(&host);
+        let path = unescape_pct(path_raw, GoUrlMode::PathOrFrag)?;
+
+        return Some(ParsedGoUrl {
+            scheme,
+            has_user,
+            host,
+            hostname,
+            path,
+            raw_query,
+            fragment,
+        });
+    }
+
+    let path = unescape_pct(hier, GoUrlMode::PathOrFrag)?;
+    Some(ParsedGoUrl {
+        scheme,
+        has_user: false,
+        host: String::new(),
+        hostname: String::new(),
+        path,
+        raw_query,
+        fragment,
+    })
+}
+
+/// Encodes `val` as JSON matching Go 1.24 `encoding/json`:
+/// - `escape_html = false`: matches Go `json.NewEncoder` with `SetEscapeHTML(false)`
+///   (`<>` and `&` raw, `U+2028`/`U+2029` escaped as `\u2028`/`\u2029`, `\b`/`\f` preserved).
+/// - `escape_html = true`: matches Go `json.Marshal` (`<`, `>`, `&` escaped as `\u003c`, `\u003e`, `\u0026`).
+pub(crate) fn encode_go_json<T: Serialize + ?Sized>(
+    val: &T,
+    escape_html: bool,
+) -> Result<String, serde_json::Error> {
+    let raw = serde_json::to_string(val)?;
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '<' if escape_html => out.push_str("\\u003c"),
+            '>' if escape_html => out.push_str("\\u003e"),
+            '&' if escape_html => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
+#[doc(hidden)]
+pub struct TestTransportContext {
+    pub(crate) budget_slot: Arc<RwLock<Option<Arc<Budget>>>>,
+}
+
+impl TestTransportContext {
+    pub fn clear_budget(&self) {
+        *self.budget_slot.write() = None;
+    }
+}
+
+#[doc(hidden)]
+pub struct TestTransportReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub on_close: Option<Box<dyn FnOnce() + Send>>,
+}
+
+pub(crate) type ProxyCheckFn = Arc<dyn Fn(&str) -> Result<Option<Url>, String> + Send + Sync>;
+pub(crate) type TransportHookFn =
+    Arc<dyn Fn(&TestTransportContext, &[u8]) -> Result<TestTransportReply, String> + Send + Sync>;
+
+pub(crate) fn resolve_env_proxy(url: &Url) -> Result<Option<Url>, String> {
+    let Some(raw_host) = url.host_str() else {
+        return Ok(None);
+    };
+    let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || is_loopback_host(host) {
+        return Ok(None);
+    }
+    if let Ok(no_proxy) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
+        for entry in no_proxy.split(',') {
+            let pat = entry.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            if pat == "*" {
+                return Ok(None);
+            }
+            let pat_host = pat
+                .split(':')
+                .next()
+                .unwrap_or(pat)
+                .trim_start_matches('.');
+            if host.eq_ignore_ascii_case(pat_host)
+                || (host.len() > pat_host.len()
+                    && host
+                        .to_ascii_lowercase()
+                        .ends_with(&format!(".{}", pat_host.to_ascii_lowercase())))
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let non_empty_var = |name: &str| -> Option<String> {
+        let val = std::env::var(name).ok()?;
+        if val.is_empty() {
+            None
+        } else {
+            Some(val)
+        }
+    };
+    let proxy_raw = match url.scheme() {
+        "https" => non_empty_var("HTTPS_PROXY")
+            .or_else(|| non_empty_var("https_proxy"))
+            .or_else(|| non_empty_var("ALL_PROXY"))
+            .or_else(|| non_empty_var("all_proxy")),
+        "http" => {
+            if std::env::var_os("REQUEST_METHOD").is_some() {
+                None
+            } else {
+                non_empty_var("HTTP_PROXY")
+                    .or_else(|| non_empty_var("http_proxy"))
+                    .or_else(|| non_empty_var("ALL_PROXY"))
+                    .or_else(|| non_empty_var("all_proxy"))
+            }
+        }
+        _ => None,
+    };
+    let Some(proxy_raw) = proxy_raw else {
+        return Ok(None);
+    };
+    let trimmed = proxy_raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidate = if !trimmed.contains("://") && !trimmed.starts_with(':') {
+        format!("http://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let Some(parsed_go) = parse_go_url(&candidate) else {
+        return Err(format!("invalid proxy URL: {trimmed}"));
+    };
+    if parsed_go.scheme.is_empty() || parsed_go.hostname.is_empty() {
+        return Err(format!("invalid proxy URL: {trimmed}"));
+    }
+    Url::parse(&candidate)
+        .map(Some)
+        .map_err(|e| format!("invalid proxy URL: {e}"))
 }
 
 pub(crate) fn thinks(effort: &str) -> bool {
@@ -144,7 +551,7 @@ fn err_paid_model() -> LlmError {
 pub struct Provider {
     pub(crate) config: ModelConfig,
     pub(crate) endpoint: String,
-    pub(crate) budget: Option<Arc<Budget>>,
+    pub(crate) budget: Arc<RwLock<Option<Arc<Budget>>>>,
     pub(crate) keys: Option<Arc<ProviderKeys>>,
     pub(crate) client: RwLock<reqwest::Client>,
     pub(crate) conn_sem: RwLock<Arc<tokio::sync::Semaphore>>,
@@ -158,6 +565,8 @@ pub struct Provider {
     pub(crate) observer: RwLock<Option<Arc<dyn ModelObserver>>>,
     pub(crate) rejected: AtomicI64,
     pub(crate) random_fn: RwLock<Option<Arc<dyn Fn() -> f64 + Send + Sync>>>,
+    pub(crate) proxy_override: RwLock<Option<ProxyCheckFn>>,
+    pub(crate) transport_hook: RwLock<Option<TransportHookFn>>,
     pub(crate) tracker: Arc<FlightTracker>,
     pub(crate) reasoning: RwLock<Option<Reasoning>>,
     pub(crate) self_weak: RwLock<Option<std::sync::Weak<Provider>>>,
@@ -166,48 +575,7 @@ pub struct Provider {
 pub(crate) fn build_http_client(hard_timeout: Duration) -> Result<reqwest::Client, LlmError> {
     // Match Go's `http.ProxyFromEnvironment`: honour HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY
     // from environment while unconditionally bypassing proxies for loopback hosts (127.0.0.1, ::1, localhost).
-    let env_proxy = reqwest::Proxy::custom(|url| {
-        let host = url.host_str()?;
-        if is_loopback_host(host) {
-            return None;
-        }
-        if let Ok(no_proxy) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
-            for entry in no_proxy.split(',') {
-                let pat = entry.trim();
-                if pat.is_empty() {
-                    continue;
-                }
-                if pat == "*" {
-                    return None;
-                }
-                let pat_host = pat.trim_start_matches('.');
-                if host.eq_ignore_ascii_case(pat_host)
-                    || (host.len() > pat_host.len()
-                        && host.to_ascii_lowercase().ends_with(&format!(".{}", pat_host.to_ascii_lowercase())))
-                {
-                    return None;
-                }
-            }
-        }
-        let proxy_raw = match url.scheme() {
-            "https" => std::env::var("HTTPS_PROXY")
-                .or_else(|_| std::env::var("https_proxy"))
-                .or_else(|_| std::env::var("ALL_PROXY"))
-                .or_else(|_| std::env::var("all_proxy"))
-                .ok(),
-            "http" => std::env::var("HTTP_PROXY")
-                .or_else(|_| std::env::var("http_proxy"))
-                .or_else(|_| std::env::var("ALL_PROXY"))
-                .or_else(|_| std::env::var("all_proxy"))
-                .ok(),
-            _ => None,
-        }?;
-        let trimmed = proxy_raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        Url::parse(trimmed).ok()
-    });
+    let env_proxy = reqwest::Proxy::custom(|url| resolve_env_proxy(url).ok().flatten());
 
     reqwest::Client::builder()
         .no_proxy()
@@ -429,7 +797,7 @@ impl Provider {
         Ok(Self {
             config,
             endpoint,
-            budget,
+            budget: Arc::new(RwLock::new(budget)),
             keys,
             client: RwLock::new(client),
             conn_sem: RwLock::new(Arc::new(tokio::sync::Semaphore::new(PROVIDER_CONNS))),
@@ -443,6 +811,8 @@ impl Provider {
             observer: RwLock::new(None),
             rejected: AtomicI64::new(0),
             random_fn: RwLock::new(None),
+            proxy_override: RwLock::new(None),
+            transport_hook: RwLock::new(None),
             tracker: FlightTracker::new(),
             reasoning: RwLock::new(None),
             self_weak: RwLock::new(None),
@@ -479,6 +849,25 @@ impl Provider {
 
     pub fn set_cache(&mut self, cache: Option<Arc<ModelCache>>) {
         self.cache = cache;
+    }
+
+    pub(crate) fn budget(&self) -> Option<Arc<Budget>> {
+        self.budget.read().clone()
+    }
+
+    #[doc(hidden)]
+    pub fn clear_budget_for_test(&self) {
+        *self.budget.write() = None;
+    }
+
+    #[doc(hidden)]
+    pub fn set_proxy_for_test(&self, f: Option<ProxyCheckFn>) {
+        *self.proxy_override.write() = f;
+    }
+
+    #[doc(hidden)]
+    pub fn set_transport_for_test(&self, f: Option<TransportHookFn>) {
+        *self.transport_hook.write() = f;
     }
 
     #[doc(hidden)]
@@ -641,7 +1030,7 @@ impl Provider {
             .max(amount);
         cost = cost.min(peak);
         if self
-            .budget
+            .budget()
             .as_ref()
             .map(|b| b.reserve_unknown_usage())
             .unwrap_or(false)
@@ -789,7 +1178,7 @@ impl Provider {
         let current_reasoning = self.reasoning.read().clone();
         let effort = self.effort(current_reasoning.as_ref());
         let body_val = self.completion_body(&effort, system, prompt, json_only, max_tokens);
-        let encoded_str = stringify_json(&body_val)
+        let encoded_str = encode_go_json(&body_val, false)
             .map_err(|_| LlmError::plain("model request contains invalid JSON"))?;
         let encoded = encoded_str.into_bytes();
         if encoded.len() > MAX_REQUEST_BYTES {
@@ -1246,6 +1635,13 @@ impl Completer for Provider {
             .collect()
     }
 
+    fn collect_providers(self: Arc<Self>) -> Vec<Arc<Provider>> {
+        if self.self_weak.read().is_none() {
+            *self.self_weak.write() = Some(Arc::downgrade(&self));
+        }
+        vec![self]
+    }
+
     fn select_candidate(
         &self,
         role: &str,
@@ -1314,13 +1710,13 @@ impl Decider for Provider {
         }
 
         if self.config.kind != "jev" {
-            let mut prompt_map = serde_json::Map::new();
-            prompt_map.insert(
-                "questions".to_string(),
-                serde_json::to_value(questions).unwrap_or(Value::Null),
-            );
-            prompt_map.insert("state".to_string(), state.clone());
-            let prompt = serde_json::to_string(&Value::Object(prompt_map)).unwrap_or_default();
+            #[derive(Serialize)]
+            struct DecidePrompt<'a> {
+                questions: &'a BTreeMap<String, Question>,
+                state: &'a Value,
+            }
+            let prompt =
+                encode_go_json(&DecidePrompt { questions, state }, true).unwrap_or_default();
 
             let check = |text: &str| -> Result<(), LlmError> {
                 decision_answers(text, questions).map(|_| ())
@@ -1387,6 +1783,13 @@ impl Decider for Provider {
             .and_then(|w| w.upgrade())
             .into_iter()
             .collect()
+    }
+
+    fn collect_providers(self: Arc<Self>) -> Vec<Arc<Provider>> {
+        if self.self_weak.read().is_none() {
+            *self.self_weak.write() = Some(Arc::downgrade(&self));
+        }
+        vec![self]
     }
 }
 
@@ -1577,48 +1980,23 @@ fn output_language_directive() -> Option<&'static str> {
 }
 
 fn valid_local_base_url(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains([' ', '\t', '\r', '\n']) {
-        return false;
-    }
-    let Ok(u) = Url::parse(raw) else {
+    let Some(u) = parse_go_url(raw) else {
         return false;
     };
-    if u.scheme() != "http"
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || raw.contains('?')
-        || raw.contains('#')
-        || raw.contains('@')
-    {
-        return false;
-    }
-    u.host_str().map(is_loopback_host).unwrap_or(false)
+    u.scheme == "http"
+        && !u.has_user
+        && u.raw_query.is_empty()
+        && u.fragment.is_empty()
+        && is_loopback_host(&u.hostname)
 }
 
 fn valid_openai_base_url(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains([' ', '\t', '\r', '\n']) {
-        return false;
-    }
-    let Ok(u) = Url::parse(raw) else {
+    let Some(u) = parse_go_url(raw) else {
         return false;
     };
-    if !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || raw.contains('?')
-        || raw.contains('#')
-        || raw.contains('@')
-    {
-        return false;
-    }
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    if host.is_empty() {
-        return false;
-    }
-    u.scheme() == "https" || (u.scheme() == "http" && is_loopback_host(host))
+    !u.has_user
+        && u.raw_query.is_empty()
+        && u.fragment.is_empty()
+        && !u.hostname.is_empty()
+        && (u.scheme == "https" || (u.scheme == "http" && is_loopback_host(&u.hostname)))
 }

@@ -78,6 +78,11 @@ pub trait Completer: Send + Sync {
         Vec::new()
     }
 
+    /// Collects underlying `Provider` instances directly from `Arc<Self>` without requiring `self_weak`.
+    fn collect_providers(self: Arc<Self>) -> Vec<Arc<Provider>> {
+        self.providers()
+    }
+
     /// Runtime candidate/reasoning switch hook used by `Models::use_candidate`.
     fn select_candidate(
         &self,
@@ -140,6 +145,10 @@ pub trait Decider: Send + Sync {
     fn providers(&self) -> Vec<Arc<Provider>> {
         Vec::new()
     }
+
+    fn collect_providers(self: Arc<Self>) -> Vec<Arc<Provider>> {
+        self.providers()
+    }
 }
 
 pub const OUTCOME_OK: &str = "ok";
@@ -194,17 +203,17 @@ impl Models {
             }
         };
         if let Some(planner) = &self.planner {
-            for p in planner.providers() {
+            for p in Arc::clone(planner).collect_providers() {
                 add(p);
             }
         }
         if let Some(judge) = &self.judge {
-            for p in judge.providers() {
+            for p in Arc::clone(judge).collect_providers() {
                 add(p);
             }
         }
         if let Some(consolidator) = &self.consolidator {
-            for p in consolidator.providers() {
+            for p in Arc::clone(consolidator).collect_providers() {
                 add(p);
             }
         }

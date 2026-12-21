@@ -227,6 +227,10 @@ impl Completer for RoleModel {
         self.candidates.clone()
     }
 
+    fn collect_providers(self: Arc<Self>) -> Vec<Arc<Provider>> {
+        self.candidates.clone()
+    }
+
     fn select_candidate(
         &self,
         _role: &str,
@@ -289,6 +293,10 @@ impl Decider for RoleModel {
     }
 
     fn providers(&self) -> Vec<Arc<Provider>> {
+        self.candidates.clone()
+    }
+
+    fn collect_providers(self: Arc<Self>) -> Vec<Arc<Provider>> {
         self.candidates.clone()
     }
 }

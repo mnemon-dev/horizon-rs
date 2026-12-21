@@ -143,7 +143,7 @@ pub fn mask(text: &str) -> (String, HashMap<String, usize>) {
                     return caps[0].to_string();
                 }
                 *counts.entry(kind.to_string()).or_insert(0) += 1;
-                format!("{}[{} ending {}]", &caps[1], kind, &value[value.len() - 4..])
+                format!("{}[{} ending {}]", &caps[1], kind, tail_four(&value))
             })
             .into_owned();
     }
@@ -171,6 +171,10 @@ pub fn mask(text: &str) -> (String, HashMap<String, usize>) {
         .into_owned();
 
     (text, counts)
+}
+
+fn tail_four(value: &str) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(&value.as_bytes()[value.len() - 4..])
 }
 
 fn luhn_valid(digits: &str) -> bool {
@@ -328,5 +332,54 @@ mod tests {
             assert_eq!(got_text, want_text, "mask({input:?}) text mismatch");
             assert_eq!(got_counts, expected, "mask({input:?}) counts mismatch");
         }
+    }
+
+    #[test]
+    fn test_mask_unicode_case_fold_unclosed_pem_and_overlaps() {
+        // Multi-byte Unicode characters that case-fold to ASCII ('K' U+212A -> 'K', 'ſ' U+017F -> 'S')
+        // match Go RE2 `(?i)` and replace split UTF-8 tail bytes with U+FFFD without panicking.
+        let (m1, c1) = mask("passport: YA9237\u{212A}12");
+        assert_eq!(m1, "passport: [passport ending \u{FFFD}\u{FFFD}12]");
+        assert_eq!(c1.get(KIND_PASSPORT), Some(&1));
+
+        let (m2, c2) = mask("passport: YA9237\u{017F}12");
+        assert_eq!(m2, "passport: [passport ending \u{017F}12]");
+        assert_eq!(c2.get(KIND_PASSPORT), Some(&1));
+
+        let (m3, c3) = mask("license: AB123\u{212A}45");
+        assert_eq!(m3, "license: [license ending \u{FFFD}\u{FFFD}45]");
+        assert_eq!(c3.get(KIND_LICENSE), Some(&1));
+
+        let (m4, c4) = mask("passport: YA923\u{017F}123");
+        assert_eq!(m4, "passport: [passport ending \u{FFFD}123]");
+        assert_eq!(c4.get(KIND_PASSPORT), Some(&1));
+
+        let (m5, c5) = mask("pa\u{017F}\u{017F}word: Hunter2!x");
+        assert_eq!(m5, "pa\u{017F}\u{017F}word: [hidden]");
+        assert_eq!(c5.get(KIND_PASSWORD), Some(&1));
+
+        // Unclosed PEM private key hides everything from BEGIN marker to EOF.
+        let unclosed_pem = "prefix -----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIG...\nstill secret at eof";
+        let (got_pem, pem_counts) = mask(unclosed_pem);
+        assert_eq!(got_pem, "prefix [secret]");
+        assert_eq!(pem_counts.get(KIND_SECRET), Some(&1));
+
+        // Overlapping / combined sensitive items in one payload (secret, email, card, SSN, phone, GitHub/JWT tokens)
+        let combined = concat!(
+            "token ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD ",
+            "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIz ",
+            "contact alice@example.org or +1 415 555 0199 ",
+            "pay 4242-4242-4242-4242 ssn 123-45-6789"
+        );
+        let (got_comb, comb_counts) = mask(combined);
+        assert_eq!(
+            got_comb,
+            "token [secret] jwt [secret] contact [email] or [phone ending 0199] pay [card ending 4242] ssn [SSN ending 6789]"
+        );
+        assert_eq!(comb_counts.get(KIND_SECRET), Some(&2));
+        assert_eq!(comb_counts.get(KIND_EMAIL), Some(&1));
+        assert_eq!(comb_counts.get(KIND_PHONE), Some(&1));
+        assert_eq!(comb_counts.get(KIND_CARD), Some(&1));
+        assert_eq!(comb_counts.get(KIND_SSN), Some(&1));
     }
 }

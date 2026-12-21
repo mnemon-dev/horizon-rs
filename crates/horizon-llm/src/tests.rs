@@ -6,24 +6,24 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-const DEEPSEEK_REPLY: &str = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}"#;
-const DEEPSEEK_REPLY_CNY: f64 = 100.0 * 2.0 / 1e6 + 10.0 * 8.0 / 1e6;
-const JEV_REPLY: &str = r#"{"model":"jev-1.13.0","answers":{"a":{"type":"noul","noul":0.8}},"usage":{"input_tokens":1000,"output_tokens":1}}"#;
-const JEV_REPLY_USD: f64 = 1000.0 * 0.042 / 1e6;
+pub(crate) const DEEPSEEK_REPLY: &str = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}"#;
+pub(crate) const DEEPSEEK_REPLY_CNY: f64 = 100.0 * 2.0 / 1e6 + 10.0 * 8.0 / 1e6;
+pub(crate) const JEV_REPLY: &str = r#"{"model":"jev-1.13.0","answers":{"a":{"type":"noul","noul":0.8}},"usage":{"input_tokens":1000,"output_tokens":1}}"#;
+pub(crate) const JEV_REPLY_USD: f64 = 1000.0 * 0.042 / 1e6;
 
-fn near(a: f64, b: f64) -> bool {
+pub(crate) fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
 }
 
-fn temp_dir(prefix: &str) -> PathBuf {
+pub(crate) fn temp_dir(prefix: &str) -> PathBuf {
     static SEQ: AtomicUsize = AtomicUsize::new(1);
     let dir = std::env::temp_dir().join(format!(
         "hz-llm-test-{}-{}-{}",
@@ -35,7 +35,7 @@ fn temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
-fn binary_q(instructions: &str) -> Question {
+pub(crate) fn binary_q(instructions: &str) -> Question {
     Question {
         question_type: "noul".to_string(),
         instructions: instructions.to_string(),
@@ -44,16 +44,16 @@ fn binary_q(instructions: &str) -> Question {
 }
 
 #[derive(Debug, Clone)]
-struct RecordedReq {
-    method: String,
-    path: String,
-    version: String,
-    auth: String,
-    body: Vec<u8>,
-    arrived: Instant,
+pub(crate) struct RecordedReq {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) version: String,
+    pub(crate) auth: String,
+    pub(crate) body: Vec<u8>,
+    pub(crate) arrived: Instant,
 }
 
-enum MockReply {
+pub(crate) enum MockReply {
     Response {
         status: u16,
         headers: Vec<(String, String)>,
@@ -75,10 +75,15 @@ enum MockReply {
         interval_ms: u64,
         final_body: Vec<u8>,
     },
+    WaitGate {
+        gate: Arc<(AtomicBool, tokio::sync::Notify)>,
+        drop_conn: bool,
+        body: Vec<u8>,
+    },
 }
 
 impl MockReply {
-    fn ok_json(body: impl Into<String>) -> Self {
+    pub(crate) fn ok_json(body: impl Into<String>) -> Self {
         Self::Response {
             status: 200,
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
@@ -86,7 +91,7 @@ impl MockReply {
         }
     }
 
-    fn status(code: u16) -> Self {
+    pub(crate) fn status(code: u16) -> Self {
         Self::Response {
             status: code,
             headers: Vec::new(),
@@ -94,7 +99,7 @@ impl MockReply {
         }
     }
 
-    fn status_with_retry_after(code: u16, retry_after: &str) -> Self {
+    pub(crate) fn status_with_retry_after(code: u16, retry_after: &str) -> Self {
         Self::Response {
             status: code,
             headers: vec![("Retry-After".to_string(), retry_after.to_string())],
@@ -103,14 +108,14 @@ impl MockReply {
     }
 }
 
-struct MockServer {
-    base_url: String,
+pub(crate) struct MockServer {
+    pub(crate) base_url: String,
     requests: Arc<Mutex<Vec<RecordedReq>>>,
     shutdown: Arc<tokio::sync::Notify>,
 }
 
 impl MockServer {
-    fn start<F>(handler: F) -> Self
+    pub(crate) fn start<F>(handler: F) -> Self
     where
         F: Fn(usize, &RecordedReq) -> MockReply + Send + Sync + 'static,
     {
@@ -151,11 +156,11 @@ impl MockServer {
         }
     }
 
-    fn requests(&self) -> Vec<RecordedReq> {
+    pub(crate) fn requests(&self) -> Vec<RecordedReq> {
         self.requests.lock().clone()
     }
 
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.requests.lock().len()
     }
 }
@@ -303,17 +308,47 @@ async fn handle_http1_conn<F>(
                 let _ = stream.write_all(&final_body).await;
                 let _ = stream.flush().await;
             }
+            MockReply::WaitGate {
+                gate,
+                drop_conn,
+                body: resp_body,
+            } => {
+                loop {
+                    let notified = gate.1.notified();
+                    if gate.0.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+                    if gate.0.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                if drop_conn {
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    resp_body.len()
+                );
+                if stream.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                if stream.write_all(&resp_body).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+            }
         }
     }
 }
 
 #[derive(Debug, Clone)]
-struct AttemptRow {
-    reserved: f64,
-    actual: Option<f64>,
+pub(crate) struct AttemptRow {
+    pub(crate) reserved: f64,
+    pub(crate) actual: Option<f64>,
 }
 
-fn read_budget_attempts(path: &std::path::Path) -> Vec<AttemptRow> {
+pub(crate) fn read_budget_attempts(path: &std::path::Path) -> Vec<AttemptRow> {
     let conn = Connection::open(path).unwrap();
     let mut stmt = conn
         .prepare("SELECT reserved, actual FROM attempts ORDER BY rowid")
@@ -329,7 +364,7 @@ fn read_budget_attempts(path: &std::path::Path) -> Vec<AttemptRow> {
     .collect()
 }
 
-fn read_account_held_spent(path: &std::path::Path, kind: &str) -> (f64, f64) {
+pub(crate) fn read_account_held_spent(path: &std::path::Path, kind: &str) -> (f64, f64) {
     let conn = Connection::open(path).unwrap();
     conn.query_row(
         "SELECT held, spent FROM accounts WHERE kind=?1",
@@ -340,16 +375,16 @@ fn read_account_held_spent(path: &std::path::Path, kind: &str) -> (f64, f64) {
 }
 
 #[derive(Default)]
-struct AttemptLog {
+pub(crate) struct AttemptLog {
     events: Mutex<Vec<AttemptEvent>>,
 }
 
 impl AttemptLog {
-    fn seen(&self) -> Vec<AttemptEvent> {
+    pub(crate) fn seen(&self) -> Vec<AttemptEvent> {
         self.events.lock().clone()
     }
 
-    fn outcomes(&self) -> String {
+    pub(crate) fn outcomes(&self) -> String {
         self.seen()
             .into_iter()
             .map(|e| e.outcome)
@@ -357,7 +392,7 @@ impl AttemptLog {
             .join(" ")
     }
 
-    fn counts(&self) -> HashMap<String, usize> {
+    pub(crate) fn counts(&self) -> HashMap<String, usize> {
         let mut m = HashMap::new();
         for e in self.seen() {
             *m.entry(e.outcome).or_insert(0) += 1;
