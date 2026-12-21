@@ -1692,10 +1692,12 @@ impl Overlay {
     }
 }
 
+#[allow(dead_code)]
 fn default_some_empty_processed() -> Option<HashMap<String, i64>> {
     Some(HashMap::new())
 }
 
+#[allow(dead_code)]
 fn is_none_or_empty_processed(p: &Option<HashMap<String, i64>>) -> bool {
     let _ = p;
     false
