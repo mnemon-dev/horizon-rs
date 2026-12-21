@@ -113,20 +113,132 @@ impl ConsolidateError {
     }
 }
 
-/// Escapes `<`, `>`, and `&` in valid `serde_json::to_string` output identically to Go's
-/// `encoding/json.Marshal` (`escapeHTML = true`), ensuring SHA-256 digests over JSON structs
-/// (`extractionKeyWithModel`, `policyHash`) match Go byte-for-byte.
-pub fn go_escape_json_html(json: &str) -> String {
-    if !json.contains(['<', '>', '&']) {
-        return json.to_string();
+fn format_go_json_float(tok: &str) -> String {
+    let Ok(f) = tok.parse::<f64>() else {
+        return tok.to_string();
+    };
+    if !f.is_finite() {
+        return tok.to_string();
     }
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0".to_string()
+        } else {
+            "0".to_string()
+        };
+    }
+    let abs = f.abs();
+    if !(1e-6..1e21).contains(&abs) {
+        let s = format!("{f:e}");
+        if let Some((mant, exp)) = s.split_once('e') {
+            if let Some(neg_exp) = exp.strip_prefix('-') {
+                return format!("{mant}e-{neg_exp}");
+            }
+            let pos_exp = exp.strip_prefix('+').unwrap_or(exp);
+            if pos_exp.len() == 1 {
+                return format!("{mant}e+0{pos_exp}");
+            }
+            return format!("{mant}e+{pos_exp}");
+        }
+        return s;
+    }
+    format!("{f}")
+}
+
+/// Compacts a valid JSON snippet (`json.RawMessage` parity): strips unquoted whitespace
+/// and escapes `<`, `>`, `&`, `U+2028`, `U+2029` inside strings without altering raw number lexemes.
+pub fn go_compact_json_raw(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut chars = json.chars();
+    let mut in_string = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            match ch {
+                '"' => {
+                    in_string = false;
+                    out.push('"');
+                }
+                '\\' => {
+                    out.push('\\');
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                }
+                '<' => out.push_str("\\u003c"),
+                '>' => out.push_str("\\u003e"),
+                '&' => out.push_str("\\u0026"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
+                _ => out.push(ch),
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_string = true;
+                    out.push('"');
+                }
+                ' ' | '\t' | '\r' | '\n' => {}
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
+}
+
+/// Canonicalizes valid `serde_json::to_string` output identically to Go 1.21+
+/// `encoding/json.Marshal` (`escapeHTML = true`):
+/// - inside strings: preserves `\` escapes (including `\b`, `\f`, `\"`, `\\`) and escapes `<`, `>`, `&`, `U+2028`, `U+2029`
+/// - outside strings: strips unquoted JSON whitespace and formats `f64` numbers per Go `floatEncoder` (`5.0` -> `5`).
+pub fn go_escape_json_html(json: &str) -> String {
     let mut out = String::with_capacity(json.len() + 16);
-    for ch in json.chars() {
-        match ch {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            _ => out.push(ch),
+    let mut chars = json.chars().peekable();
+    let mut in_string = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            match ch {
+                '"' => {
+                    in_string = false;
+                    out.push('"');
+                }
+                '\\' => {
+                    out.push('\\');
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                }
+                '<' => out.push_str("\\u003c"),
+                '>' => out.push_str("\\u003e"),
+                '&' => out.push_str("\\u0026"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
+                _ => out.push(ch),
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_string = true;
+                    out.push('"');
+                }
+                ' ' | '\t' | '\r' | '\n' => {}
+                '-' | '0'..='9' => {
+                    let mut tok = String::new();
+                    tok.push(ch);
+                    while let Some(&nc) = chars.peek() {
+                        if nc.is_ascii_digit() || matches!(nc, '.' | 'e' | 'E' | '+' | '-') {
+                            tok.push(nc);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if tok.contains(['.', 'e', 'E']) {
+                        out.push_str(&format_go_json_float(&tok));
+                    } else {
+                        out.push_str(&tok);
+                    }
+                }
+                _ => out.push(ch),
+            }
         }
     }
     out

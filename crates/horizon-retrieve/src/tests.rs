@@ -1,17 +1,19 @@
+use crate::order::record_time;
+use crate::plan::last_message;
 use crate::{
     evidence_text_units, open_reader, open_with_models, with_read_trace, CallContext, Config,
-    Message, ReadPolicy, ReadRequest, ReadTrace, RetrieveError, ViewConfig, SEARCH_MODE_GROUNDED,
-    STRATEGY_SIMPLE,
+    Message, ReadPolicy, ReadRequest, ReadTrace, RetrieveError, SafetyConfig, ViewConfig,
+    SEARCH_MODE_GROUNDED, STRATEGY_SIMPLE,
 };
 use horizon_consolidate::{
     Change as MaintainChange, Config as ConsolidateConfig, ConsolidateRequest, Maintenance,
-    Witness as MaintainWitness, MODE_LAYERED,
+    RoleReading, Witness as MaintainWitness, MODE_LAYERED,
 };
-use horizon_llm::{Completer, Decider, LlmError, Models, Question};
+use horizon_llm::{Completer, Decider, LlmError, ModelConfig, Models, Question};
 use horizon_safety::{sha256_hex, Usage};
 use horizon_store::{
-    open, write, Evidence, PutSourceDocumentRequest, Reference, RegisterSourceRequest, Scope,
-    SessionPosition, SourceSpec, WriteRequest,
+    open, write, EmbeddingConfig, Evidence, IndexPolicy, PutSourceDocumentRequest, Reference,
+    RegisterSourceRequest, Scope, SessionPosition, SourceSpec, WriteRequest,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -489,14 +491,10 @@ fn test_non_grounded_multi_round_loop_trace_file_and_open_reader() {
             func: Box::new(|system, prompt| {
                 if system.contains(r#"{"events":"#) {
                     r#"{"events":[{"thread":"new: Infra","date":"2026/04/01","text":"Redis sentinel on 26379 and Tuesday failover drill.","entities":["Redis"],"records":["r0"]}],"facts":[{"key":"redis · sentinel_port","value":"26379","date":"2026/04/01","records":["r0"]}],"directives":[]}"#.to_string()
-                } else if system.contains("NEED:") || prompt.contains("Define the information needs") {
+                } else if prompt.contains("NOT FOUND YET:") {
+                    "failover Tuesday".to_string()
+                } else if prompt.contains("NEED:") {
                     "NEED: Redis sentinel port\nALL: failover drill day".to_string()
-                } else if prompt.contains("Unmet needs") || system.contains("STOP") {
-                    if prompt.contains("failover") && !prompt.contains("Tuesday") {
-                        "MORE: failover Tuesday".to_string()
-                    } else {
-                        "STOP".to_string()
-                    }
                 } else {
                     "redis sentinel\nfailover drill".to_string()
                 }
@@ -620,5 +618,551 @@ fn test_custom_prompt_validation_rejects_unknown_placeholder() {
         Models::default(),
     );
     assert!(res.is_err(), "expected invalid prompt placeholder to be rejected");
+}
+
+#[test]
+fn test_audit_oracle_policy_hashes_and_apply_mode_defaults() {
+    let dir = TestDir::new();
+    let st = Arc::new(open(dir.path().join("records.db"), false).expect("open store"));
+
+    let policy_of = |mut cfg: Config| -> String {
+        let d = TestDir::new();
+        cfg.allow_model_free = true;
+        let ag = open_with_models(st.clone(), d.str_path(), cfg, false, Models::default())
+            .expect("open_with_models");
+        let p = ag.policy().to_string();
+        ag.close().unwrap();
+        p
+    };
+
+    // 1. Minimal valid config
+    assert_eq!(
+        policy_of(Config {
+            version: 1,
+            strategy: STRATEGY_SIMPLE.to_string(),
+            ..Config::default()
+        }),
+        "memory-agent/simple/fe1ea209a7ec6bf6aff7263664850366f596b19de04cc4b758887640cc7d9904"
+    );
+
+    // 2. Exact workspace.DefaultMemoryConfig() AND Config::apply_mode_defaults()
+    let mut def_cfg = Config::default();
+    def_cfg.apply_mode_defaults();
+    assert_eq!(
+        policy_of(def_cfg),
+        "memory-agent/simple/e9e5b1996f1f3c8f59995988e37be8f73117879377690af6a1fc22b673bd8606"
+    );
+
+    // 3. Lite mode config with ignored runtime fields
+    assert_eq!(
+        policy_of(Config {
+            mode: "lite".to_string(),
+            read_trace_directory: "/tmp/trace".to_string(),
+            model_cache: "/tmp/model-cache.jsonl".to_string(),
+            reserve_unknown_usage: true,
+            version: 1,
+            strategy: STRATEGY_SIMPLE.to_string(),
+            policy: Some(ReadPolicy {
+                planning: true,
+                screening: true,
+                judging: true,
+                coverage: true,
+                loop_enabled: true,
+                consolidation: false,
+            }),
+            view: Some(ViewConfig {
+                max_items: 20,
+                max_characters: 12000,
+                max_candidates: 48,
+                compact: true,
+                order: "time".to_string(),
+                ..ViewConfig::default()
+            }),
+            ..Config::default()
+        }),
+        "memory-agent/simple/6ab35917fce1e06727c30b046b6f65728798507d9544019716df9db654616177"
+    );
+
+    // 4. Rich config with fractional floats (0.4, 1.6) and HTML prompts
+    let mut budgets4 = BTreeMap::new();
+    budgets4.insert("daily".to_string(), 2.5);
+    budgets4.insert("monthly".to_string(), 25.75);
+    let mut roles4 = BTreeMap::new();
+    roles4.insert("user".to_string(), "full".to_string());
+    roles4.insert("assistant".to_string(), "excerpt".to_string());
+    let mut prompts4 = BTreeMap::new();
+    prompts4.insert(
+        "planner.cues.count".to_string(),
+        serde_json::value::RawValue::from_string("6".to_string()).unwrap(),
+    );
+    prompts4.insert(
+        "judge.topic.text".to_string(),
+        serde_json::value::RawValue::from_string(
+            r#""Thread <{title}> & {count} ({first}..{last}): {latest}""#.to_string(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        policy_of(Config {
+            mode: "full".to_string(),
+            version: 1,
+            strategy: STRATEGY_SIMPLE.to_string(),
+            embedding: Some(EmbeddingConfig {
+                url: "http://127.0.0.1:11434/v1/embeddings".to_string(),
+                model: "nomic-embed-text".to_string(),
+                query_prefix: "search_query: ".to_string(),
+                document_prefix: "search_document: ".to_string(),
+            }),
+            planner: Some(ModelConfig {
+                kind: "openai".to_string(),
+                model: "gpt-4.1-mini".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+                key_env: "OPENAI_API_KEY".to_string(),
+                price_in: 0.4,
+                price_out: 1.6,
+                api: "chat".to_string(),
+                ..ModelConfig::default()
+            }),
+            judge: Some(ModelConfig {
+                kind: "jev".to_string(),
+                model: "jev-1.14.0".to_string(),
+                key_env: "JEV_API_KEY".to_string(),
+                ..ModelConfig::default()
+            }),
+            budget_file: "/tmp/model-budget.db".to_string(),
+            budgets: budgets4,
+            view: Some(ViewConfig {
+                search_mode: SEARCH_MODE_GROUNDED.to_string(),
+                max_items: 20,
+                max_characters: 12000,
+                max_candidates: 48,
+                compact: true,
+                route_before_pack: true,
+                order: "time".to_string(),
+                ..ViewConfig::default()
+            }),
+            consolidation: Some(ConsolidateConfig {
+                mode: "layered".to_string(),
+                link_candidates: 8,
+                read: Some(RoleReading::new("full", 240, roles4)),
+                ..ConsolidateConfig::default()
+            }),
+            safety: Some(SafetyConfig { mask: true }),
+            prompts: prompts4,
+            ..Config::default()
+        }),
+        "memory-agent/simple/a3f4896149c336668d9c36f7c2e1a5e93dcbd32f664cae4e62b2c2e1f2cf33b9"
+    );
+
+    // 5. Whole-number floats (5.0, 1.0, 2.0) and padded RawValue (" 6 ")
+    let mut budgets5 = BTreeMap::new();
+    budgets5.insert("daily".to_string(), 5.0);
+    let mut prompts5 = BTreeMap::new();
+    prompts5.insert(
+        "planner.cues.count".to_string(),
+        serde_json::value::RawValue::from_string(" 6 ".to_string()).unwrap(),
+    );
+    assert_eq!(
+        policy_of(Config {
+            version: 1,
+            strategy: STRATEGY_SIMPLE.to_string(),
+            planner: Some(ModelConfig {
+                kind: "openai".to_string(),
+                model: "custom-model".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+                key_env: "OPENAI_API_KEY".to_string(),
+                price_in: 1.0,
+                price_out: 2.0,
+                ..ModelConfig::default()
+            }),
+            budgets: budgets5,
+            prompts: prompts5,
+            ..Config::default()
+        }),
+        "memory-agent/simple/ba9dc8898b8379d5b96a08f46500c7c144a9303e8476b7fbe4207f0337aa3b91"
+    );
+}
+
+#[test]
+fn test_plan_joint_null_tolerance_and_directory_html_escaping() {
+    let dir = TestDir::new();
+    let st = Arc::new(open(dir.path().join("records.db"), false).expect("open store"));
+    let ctx = CallContext::background();
+
+    write(
+        &st,
+        WriteRequest {
+            id: "html-doc".to_string(),
+            text: format!("{}Alert <tag> & > release Monday.", "Context pad. ".repeat(10)),
+            ..WriteRequest::default()
+        },
+    )
+    .expect("write html-doc");
+
+    let seen_directory = Arc::new(parking_lot::Mutex::new(String::new()));
+    let planner_mode = Arc::new(parking_lot::Mutex::new(0usize));
+
+    let seen_dir_clone = seen_directory.clone();
+    let mode_clone = planner_mode.clone();
+    let models = Models {
+        planner: Some(Arc::new(StubPlanner {
+            func: Box::new(move |system, prompt| {
+                if system.contains(r#"{"events":"#) {
+                    return r#"{"events":[{"thread":"new: Release <tag> & >","date":"2026/03/01","text":"Alert <tag> & > release Monday.","records":["r0"]}],"facts":[],"directives":[]}"#.to_string();
+                }
+                *seen_dir_clone.lock() = prompt.to_string();
+                match *mode_clone.lock() {
+                    0 => r#"{"needs":null}"#.to_string(),
+                    1 => r#"{"needs":[{"text":null,"all":null,"queries":null,"anchors":null},{"text":"release schedule","all":null,"queries":["release Monday",null],"anchors":null}]}"#.to_string(),
+                    _ => r#"{}"#.to_string(),
+                }
+            }),
+        })),
+        judge: Some(Arc::new(StubJudge {
+            func: Box::new(|_, questions| {
+                questions
+                    .keys()
+                    .map(|k| (k.clone(), if k.starts_with('s') { 0.05 } else { 0.9 }))
+                    .collect()
+            }),
+        })),
+        consolidator: None,
+    };
+
+    let agent = open_with_models(
+        st,
+        dir.str_path(),
+        Config {
+            version: 1,
+            strategy: STRATEGY_SIMPLE.to_string(),
+            consolidation: Some(ConsolidateConfig {
+                mode: MODE_LAYERED.to_string(),
+                batch_characters: 100,
+                max_batches: 4,
+                ..ConsolidateConfig::default()
+            }),
+            view: Some(ViewConfig {
+                search_mode: SEARCH_MODE_GROUNDED.to_string(),
+                max_items: 8,
+                max_characters: 4000,
+                max_candidates: 24,
+                compact: true,
+                route_before_pack: true,
+                ..ViewConfig::default()
+            }),
+            ..Config::default()
+        },
+        false,
+        models,
+    )
+    .expect("open_with_models");
+
+    agent
+        .consolidate(&ctx, ConsolidateRequest::default())
+        .expect("consolidate");
+
+    // Case 0: `"needs": null` succeeds and DIRECTORY escapes `<`, `>`, `&`
+    let v0 = agent
+        .read(
+            &ctx,
+            ReadRequest {
+                question: "When is release Monday?".to_string(),
+                ..ReadRequest::default()
+            },
+        )
+        .expect("needs:null must fall back to last_message");
+    assert!(!v0.records.is_empty());
+    let prompt_sent = seen_directory.lock().clone();
+    assert!(
+        prompt_sent.contains(r"\u003ctag\u003e \u0026 \u003e"),
+        "expected Go HTML escaping in DIRECTORY prompt, got:\n{prompt_sent}"
+    );
+
+    // Case 1: null inner fields (`text`, `all`, `queries`, `anchors`, and null query element)
+    *planner_mode.lock() = 1;
+    let v1 = agent
+        .read(
+            &ctx,
+            ReadRequest {
+                question: "When is release Monday?".to_string(),
+                ..ReadRequest::default()
+            },
+        )
+        .expect("null inner JointNeed fields must succeed");
+    assert!(!v1.records.is_empty());
+
+    // Case 2: missing `"needs"` key still errors
+    *planner_mode.lock() = 2;
+    assert!(
+        agent
+            .read(
+                &ctx,
+                ReadRequest {
+                    question: "When is release Monday?".to_string(),
+                    ..ReadRequest::default()
+                },
+            )
+            .is_err(),
+        "missing needs key must return error"
+    );
+
+    agent.close().unwrap();
+}
+
+#[test]
+fn test_strict_record_time_and_date_line_ascii_word_boundary() {
+    assert!(record_time("2026-5-1").is_none());
+    assert!(record_time("+999-05-01").is_none());
+    assert!(record_time("2026-05-01t12:00:00z").is_none());
+    assert!(record_time("2026-05-01 12:00:00Z").is_none());
+    assert!(record_time("2026-05-01T12:00:60Z").is_none());
+    assert!(record_time("2026-05-01T12:00:00.Z").is_none());
+    assert!(record_time("2026-05-01T12:00:00,Z").is_none());
+    assert!(record_time("2026-05-01T5:4:05Z").is_none());
+    assert!(record_time("2026-05-01T5:04:5Z").is_none());
+    assert!(record_time("2026-05-01T12:00:00+25:00").is_none());
+    assert!(record_time("2026-05-01T12:00:00+8:00").is_none());
+
+    assert!(record_time("2026-05-01").is_some());
+    assert_eq!(
+        record_time("2026-05-01T12:00:00.1234567899Z"),
+        record_time("2026-05-01T12:00:00.123456789Z")
+    );
+    assert_eq!(
+        record_time("2026-05-01T12:00:00,123Z"),
+        record_time("2026-05-01T12:00:00.123Z")
+    );
+    assert_eq!(
+        record_time("2026-05-01T12:00:00,1234567899+08:00"),
+        record_time("2026-05-01T04:00:00.123456789Z")
+    );
+    assert_eq!(
+        record_time("2026-05-01T5:04:05Z"),
+        record_time("2026-05-01T05:04:05Z")
+    );
+    assert_eq!(
+        record_time("2026-05-01T12:00:00+24:00"),
+        record_time("2026-04-30T12:00:00Z")
+    );
+    assert_eq!(
+        record_time("2026-05-01T12:00:00-24:00"),
+        record_time("2026-05-02T12:00:00Z")
+    );
+    assert_eq!(
+        record_time("2026-05-01T12:00:00+24:30"),
+        record_time("2026-04-30T11:30:00Z")
+    );
+    assert_eq!(
+        record_time("2026-05-01T12:00:00+08:60"),
+        record_time("2026-05-01T03:00:00Z")
+    );
+
+    assert_eq!(
+        last_message(&[Message {
+            role: "user".to_string(),
+            text: "date时间: 2026-01-01\nactual question".to_string(),
+        }]),
+        "actual question"
+    );
+
+    let dir = TestDir::new();
+    let st = Arc::new(open(dir.path().join("records.db"), false).expect("open store"));
+    let agent = open_with_models(
+        st.clone(),
+        dir.str_path(),
+        Config {
+            version: 1,
+            strategy: STRATEGY_SIMPLE.to_string(),
+            allow_model_free: true,
+            view: Some(ViewConfig {
+                order: "time".to_string(),
+                ..ViewConfig::default()
+            }),
+            ..Config::default()
+        },
+        false,
+        Models::default(),
+    )
+    .expect("open agent");
+    let rev = st.current_revision().unwrap();
+    let ordered = agent
+        .order_records(
+            &rev,
+            &[
+                Evidence {
+                    reference: Reference {
+                        id: "bad-single-digit".to_string(),
+                        hash: String::new(),
+                    },
+                    date: "2026-5-1".to_string(),
+                    text: "undated".to_string(),
+                    ..Evidence::default()
+                },
+                Evidence {
+                    reference: Reference {
+                        id: "valid-date".to_string(),
+                        hash: String::new(),
+                    },
+                    date: "2026-05-02".to_string(),
+                    text: "dated".to_string(),
+                    ..Evidence::default()
+                },
+            ],
+        )
+        .expect("order_records");
+    assert_eq!(ordered[0].reference.id, "valid-date");
+    assert_eq!(ordered[1].reference.id, "bad-single-digit");
+    assert!(IndexPolicy::default().version == 0);
+}
+
+#[test]
+fn test_genuine_multi_round_rewrite_loop_discovers_second_round_evidence() {
+    let dir = TestDir::new();
+    let st = Arc::new(open(dir.path().join("records.db"), false).expect("open store"));
+    let ctx = CallContext::background();
+
+    write(
+        &st,
+        WriteRequest {
+            id: "rec-port".to_string(),
+            text: "Redis sentinel listens on port 26379 in cluster alpha.".to_string(),
+            ..WriteRequest::default()
+        },
+    )
+    .expect("write port");
+    for idx in 0..22 {
+        write(
+            &st,
+            WriteRequest {
+                id: format!("rec-filler-{idx:02}"),
+                text: format!("Redis sentinel heartbeat ok on replica node {idx}."),
+                ..WriteRequest::default()
+            },
+        )
+        .expect("write filler");
+    }
+    write(
+        &st,
+        WriteRequest {
+            id: "rec-zirkon".to_string(),
+            text: "Zirkon Tuesday checkup verified zero packet loss.".to_string(),
+            ..WriteRequest::default()
+        },
+    )
+    .expect("write zirkon");
+
+    let rewrite_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rewrite_calls_clone = rewrite_calls.clone();
+
+    let models = Models {
+        planner: Some(Arc::new(StubPlanner {
+            func: Box::new(move |_system, prompt| {
+                if prompt.contains("NOT FOUND YET:") {
+                    rewrite_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    "Zirkon Tuesday".to_string()
+                } else if prompt.contains("NEED:") {
+                    "NEED: Redis sentinel port\nNEED: drill verification day".to_string()
+                } else {
+                    // Round 1 cue intentionally misses "Zirkon Tuesday" so Need 2 is unmet in round 1
+                    "Redis sentinel 26379".to_string()
+                }
+            }),
+        })),
+        judge: Some(Arc::new(StubJudge {
+            func: Box::new(|state, questions| {
+                let mut cand_texts: HashMap<String, String> = HashMap::new();
+                if let Some(cands) = state.get("candidates").and_then(|v| v.as_array()) {
+                    for c in cands {
+                        if let (Some(id), Some(txt)) = (
+                            c.get("id").and_then(|v| v.as_str()),
+                            c.get("text").and_then(|v| v.as_str()),
+                        ) {
+                            cand_texts.insert(id.to_string(), txt.to_string());
+                        }
+                    }
+                }
+                let mut out = HashMap::with_capacity(questions.len());
+                for (k, q) in questions {
+                    if k.starts_with('s') {
+                        out.insert(k.clone(), 0.02);
+                    } else if let Some((item_idx, need_idx)) =
+                        k.strip_prefix('c').and_then(|rest| rest.split_once('q'))
+                    {
+                        // Table question `c{item}q{need}`: score high only when candidate matches that need!
+                        let txt = cand_texts
+                            .get(&format!("c{item_idx}"))
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        let score = if (need_idx == "0" && txt.contains("26379"))
+                            || (need_idx == "1" && txt.contains("Zirkon"))
+                        {
+                            0.95
+                        } else {
+                            0.05
+                        };
+                        out.insert(k.clone(), score);
+                    } else {
+                        let _ = q;
+                        out.insert(k.clone(), 0.92);
+                    }
+                }
+                out
+            }),
+        })),
+        consolidator: None,
+    };
+
+    let agent = open_with_models(
+        st,
+        dir.str_path(),
+        Config {
+            version: 1,
+            strategy: STRATEGY_SIMPLE.to_string(),
+            policy: Some(ReadPolicy {
+                consolidation: false,
+                ..ReadPolicy::default()
+            }),
+            view: Some(ViewConfig {
+                search_mode: String::new(),
+                max_items: 8,
+                max_characters: 4000,
+                max_candidates: 48,
+                compact: false,
+                route_before_pack: false,
+                ..ViewConfig::default()
+            }),
+            ..Config::default()
+        },
+        false,
+        models,
+    )
+    .expect("open_with_models");
+
+    let trace = ReadTrace::new();
+    let traced_ctx = with_read_trace(&ctx, trace.clone());
+    let view = agent
+        .read(
+            &traced_ctx,
+            ReadRequest {
+                question: "What port does Redis sentinel use and what day was the rehearsal?"
+                    .to_string(),
+                ..ReadRequest::default()
+            },
+        )
+        .expect("multi-round read");
+
+    assert!(
+        rewrite_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "expected loop rewrite to be invoked for unmet round-1 need"
+    );
+    let snap = trace.snapshot();
+    assert!(
+        snap.rounds.len() >= 2,
+        "expected >= 2 loop rounds, got {}",
+        snap.rounds.len()
+    );
+    assert!(view.records.iter().any(|r| r.text.contains("26379")));
+    assert!(view.records.iter().any(|r| r.text.contains("Zirkon")));
+    agent.close().unwrap();
 }
 

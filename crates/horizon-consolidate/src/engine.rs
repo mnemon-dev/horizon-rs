@@ -425,7 +425,7 @@ pub struct Engine {
 
     pub(crate) timeline_locks:
         Mutex<HashMap<String, Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>>>,
-    pub(crate) extractions: ExtractionCache,
+    pub(crate) extractions: Arc<ExtractionCache>,
 }
 
 impl Default for Engine {
@@ -442,7 +442,7 @@ impl Default for Engine {
             prompts_fn: None,
             clock: Mutex::new(None),
             timeline_locks: Mutex::new(HashMap::new()),
-            extractions: ExtractionCache::default(),
+            extractions: Arc::new(ExtractionCache::default()),
         }
     }
 }

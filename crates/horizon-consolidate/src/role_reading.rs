@@ -57,6 +57,19 @@ fn is_read_mode(mode: &str) -> bool {
 }
 
 impl RoleReading {
+    pub fn new(
+        default: impl Into<String>,
+        excerpt: usize,
+        roles: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            session_full: false,
+            default: default.into(),
+            excerpt,
+            roles,
+        }
+    }
+
     pub fn normalized(&self) -> Result<RoleReading, RoleReadingError> {
         if !is_read_mode(&self.default) {
             return Err(RoleReadingError {

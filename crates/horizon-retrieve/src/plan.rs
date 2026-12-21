@@ -22,13 +22,13 @@ const JS_DOT: &str = r"[^\n\r\u{2028}\u{2029}]";
 
 static DATE_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)^{JS_SPACE}*(?:current{JS_SPACE}+)?(?:date|time)\b([^:\n]*):[^\n]*\n"
+        r"(?i)^{JS_SPACE}*(?:current{JS_SPACE}+)?(?:date|time)(?-u:\b)([^:\n]*):[^\n]*\n"
     ))
     .unwrap()
 });
 
 static LIST_MARK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^(?:[-*•]|\d+[.)]){JS_SPACE}*")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^(?:[-*•]|[0-9]+[.)]){JS_SPACE}*")).unwrap());
 
 static NEED_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(

@@ -2,7 +2,7 @@ use crate::compose::{clone_memory, compare_dates, sort_and_dedup_memory};
 use crate::engine::{thread_text, ConsolidateResult, Engine};
 use crate::fold::{bm25_top, lexical_tokens, same_directive, BM25Index};
 use crate::interactions::turn_support;
-use crate::layered::{outage_error, FoldJob};
+use crate::layered::{outage_error, parse_timeline_memory_json, FoldJob};
 use crate::{CallContext, ConsolidateError};
 use horizon_llm::{
     jev_request_ordered, validate_answers, Decider, PromptSet, Question, MAX_JEV_REQUEST,
@@ -173,7 +173,8 @@ impl Engine {
             } else {
                 rec.extraction_key.clone()
             };
-            let batch_mem: TimelineMemory = match serde_json::from_str(&rec.batch_memory_json) {
+            let batch_mem: TimelineMemory = match parse_timeline_memory_json(&rec.batch_memory_json)
+            {
                 Ok(m) => m,
                 Err(u_err) => {
                     let _ = store.mark_link_backfill_corrupt(

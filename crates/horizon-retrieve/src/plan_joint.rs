@@ -4,21 +4,47 @@ use crate::plan::{conversation_text, last_message, Cue, CUE_PLAN_TOKENS, NEED_PL
 use crate::simple::SimpleRun;
 use crate::source_flow::source_write_ages;
 use crate::{CallContext, RetrieveError};
-use horizon_consolidate::{parse_timeline_reply, BM25Index};
+use horizon_consolidate::{go_escape_json_html, parse_timeline_reply, BM25Index};
 use horizon_safety::{author_excerpt, js_len, js_slice};
 use horizon_store::{visible_references, IndexItem, Reference};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
+
+fn de_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn de_null_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
+fn de_null_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Vec<Option<String>>>::deserialize(deserializer)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.unwrap_or_default())
+        .collect())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct JointNeed {
-    #[serde(rename = "text", default)]
+    #[serde(rename = "text", default, deserialize_with = "de_null_string")]
     pub text: String,
-    #[serde(rename = "all", default)]
+    #[serde(rename = "all", default, deserialize_with = "de_null_bool")]
     pub all: bool,
-    #[serde(rename = "queries", default)]
+    #[serde(rename = "queries", default, deserialize_with = "de_null_string_vec")]
     pub queries: Vec<String>,
-    #[serde(rename = "anchors", default)]
+    #[serde(rename = "anchors", default, deserialize_with = "de_null_string_vec")]
     pub anchors: Vec<String>,
 }
 
@@ -64,7 +90,8 @@ impl SimpleRun {
                 used += tlen;
             }
         }
-        let data = serde_json::to_string(&preview).unwrap_or_else(|_| "[]".to_string());
+        let raw_data = serde_json::to_string(&preview).unwrap_or_else(|_| "[]".to_string());
+        let data = go_escape_json_html(&raw_data);
         let prompts = self.agent.prompts();
         let max_needs = prompts.number("planner.needs.count").max(0) as usize;
         let max_queries = prompts.number("planner.cues.count").max(0) as usize;
@@ -86,13 +113,16 @@ impl SimpleRun {
                 "joint search planner returned no JSON object".to_string(),
             ));
         };
-        let needs_val = object
-            .get("needs")
-            .cloned()
-            .ok_or_else(|| RetrieveError::Invalid("joint search planner returned invalid needs".to_string()))?;
-        let raw_needs: Vec<JointNeed> = serde_json::from_value(needs_val).map_err(|_| {
+        let needs_val = object.get("needs").cloned().ok_or_else(|| {
             RetrieveError::Invalid("joint search planner returned invalid needs".to_string())
         })?;
+        let raw_needs: Vec<JointNeed> = if needs_val.is_null() {
+            Vec::new()
+        } else {
+            serde_json::from_value(needs_val).map_err(|_| {
+                RetrieveError::Invalid("joint search planner returned invalid needs".to_string())
+            })?
+        };
 
         let mut cues = vec![Cue {
             text: js_slice(&last_message(&self.dialogue), 0, 1000).to_string(),

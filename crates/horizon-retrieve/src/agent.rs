@@ -2,9 +2,9 @@ use crate::order::VIEW_ORDER_TIME;
 use crate::simple::SimpleRun;
 use crate::{CallContext, RetrieveError};
 use horizon_consolidate::{
-    go_escape_json_html, BackfillLinksResult, Backlog, ClockFn, Config as ConsolidateConfig,
-    ConsolidateRequest, ConsolidateResult, Consolidation, Engine as ConsolidateEngine, Progress,
-    PromptsOverrideFn, ReadOverrideFn,
+    go_compact_json_raw, go_escape_json_html, BackfillLinksResult, Backlog, ClockFn,
+    Config as ConsolidateConfig, ConsolidateRequest, ConsolidateResult, Consolidation,
+    Engine as ConsolidateEngine, Progress, PromptsOverrideFn, ReadOverrideFn,
 };
 use horizon_llm::{
     check_prompts_raw, close_model_files, open_models_with as llm_open_models_with, Budget,
@@ -357,6 +357,15 @@ impl Config {
                     ..ViewConfig::default()
                 });
             }
+            if self.index.is_none() {
+                self.index = Some(IndexPolicy {
+                    version: 1,
+                    entities: true,
+                    relations: true,
+                    supersedes: true,
+                    ..IndexPolicy::default()
+                });
+            }
         }
     }
 }
@@ -619,6 +628,16 @@ impl Agent {
             .map_err(|e| RetrieveError::Invalid(e.to_string()))?;
         let mut own: Config =
             serde_json::from_str(&raw).map_err(|e| RetrieveError::Invalid(e.to_string()))?;
+        if !own.prompts.is_empty() {
+            let mut compacted = BTreeMap::new();
+            for (k, v) in &own.prompts {
+                let compact_str = go_compact_json_raw(v.get());
+                let rv = RawValue::from_string(compact_str)
+                    .map_err(|e| RetrieveError::Invalid(e.to_string()))?;
+                compacted.insert(k.clone(), rv);
+            }
+            own.prompts = compacted;
+        }
         if !own.mode.is_empty() && own.mode != "full" && own.mode != "lite" {
             return Err(RetrieveError::Invalid(format!(
                 "invalid memory config mode {:?} (must be full or lite)",

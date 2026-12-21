@@ -169,13 +169,91 @@ impl Extraction {
     }
 }
 
+fn normalize_timeline_memory_json_nulls(val: &mut serde_json::Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    for arr_key in ["threads", "events", "factOrder", "directives"] {
+        if obj.get(arr_key).is_some_and(|v| v.is_null()) {
+            obj.insert(arr_key.to_string(), serde_json::Value::Array(Vec::new()));
+        }
+    }
+    if let Some(events) = obj.get_mut("events").and_then(|v| v.as_array_mut()) {
+        for ev in events {
+            if let Some(ev_obj) = ev.as_object_mut() {
+                for k in ["records", "entities"] {
+                    if ev_obj.get(k).is_some_and(|v| v.is_null()) {
+                        ev_obj.insert(k.to_string(), serde_json::Value::Array(Vec::new()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dirs) = obj.get_mut("directives").and_then(|v| v.as_array_mut()) {
+        for d in dirs {
+            if let Some(d_obj) = d.as_object_mut() {
+                if d_obj.get("records").is_some_and(|v| v.is_null()) {
+                    d_obj.insert("records".to_string(), serde_json::Value::Array(Vec::new()));
+                }
+            }
+        }
+    }
+    match obj.get_mut("facts") {
+        Some(v) if v.is_null() => {
+            *v = serde_json::Value::Object(serde_json::Map::new());
+        }
+        Some(serde_json::Value::Object(fmap)) => {
+            for (_, fvals) in fmap.iter_mut() {
+                if fvals.is_null() {
+                    *fvals = serde_json::Value::Array(Vec::new());
+                } else if let Some(arr) = fvals.as_array_mut() {
+                    for fv in arr {
+                        if let Some(fv_obj) = fv.as_object_mut() {
+                            for k in ["records", "entities"] {
+                                if fv_obj.get(k).is_some_and(|v| v.is_null()) {
+                                    fv_obj
+                                        .insert(k.to_string(), serde_json::Value::Array(Vec::new()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_timeline_memory_json(raw: &str) -> serde_json::Result<TimelineMemory> {
+    let mut val: serde_json::Value = serde_json::from_str(raw)?;
+    normalize_timeline_memory_json_nulls(&mut val);
+    serde_json::from_value(val)
+}
+
+fn parse_durable_extraction_payload(raw: &str) -> serde_json::Result<DurableExtractionPayload> {
+    let mut val: serde_json::Value = serde_json::from_str(raw)?;
+    if let Some(obj) = val.as_object_mut() {
+        if obj.get("drops").is_some_and(|v| v.is_null()) {
+            obj.insert("drops".to_string(), serde_json::Value::Array(Vec::new()));
+        }
+        match obj.get_mut("memory") {
+            Some(m) if m.is_null() => {
+                *m = serde_json::Value::Object(serde_json::Map::new());
+            }
+            Some(m) => normalize_timeline_memory_json_nulls(m),
+            None => {}
+        }
+    }
+    serde_json::from_value(val)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DurableExtractionPayload {
-    #[serde(rename = "memory")]
+    #[serde(rename = "memory", default)]
     memory: TimelineMemory,
-    #[serde(rename = "batches")]
+    #[serde(rename = "batches", default)]
     batches: usize,
-    #[serde(rename = "failed")]
+    #[serde(rename = "failed", default)]
     failed: usize,
     #[serde(rename = "drops", default, skip_serializing_if = "Vec::is_empty")]
     drops: Vec<ConsolidateDrop>,
@@ -536,6 +614,7 @@ impl Engine {
 
         // Capture lightweight handles needed by parallel extraction threads.
         let store = self.store.clone();
+        let extractions = self.extractions.clone();
         let head_model_errors = head.model_errors;
         let head_first_error = head.first_model_error;
         let clock_now = self.now();
@@ -543,26 +622,18 @@ impl Engine {
         let keys_clone = keys.clone();
         let job_ref = job.clone();
 
-        // Pre-take any in-memory cached entries before spawning threads.
-        let mut pre_cached: Vec<Option<Extraction>> = Vec::with_capacity(batches.len());
-        for k in &keys {
-            pre_cached.push(self.extractions.take(k));
-        }
-        let pre_cached = Mutex::new(pre_cached);
-
         let run = start_extractions(ctx, batches.len(), parallel, move |tctx, i| {
-            let mut x = Extraction::default();
-            if let Some(kept) = pre_cached.lock()[i].take() {
-                x = kept;
-                x.reused = true;
-                return x;
-            }
             let key = &keys_clone[i];
+            if let Some(mut kept) = extractions.take(key) {
+                kept.reused = true;
+                return kept;
+            }
+            let mut x = Extraction::default();
             let spec = &specs[i];
             let batch = &batches_vec[i];
             if let Some(ref st) = store {
                 if let Ok(Some(rec)) = st.load_extraction(key) {
-                    if let Ok(dp) = serde_json::from_str::<DurableExtractionPayload>(&rec.payload_json)
+                    if let Ok(dp) = parse_durable_extraction_payload(&rec.payload_json)
                     {
                         let mut dropped = 0usize;
                         for d in &dp.drops {
@@ -655,6 +726,7 @@ impl Engine {
                         }
                     }
                 }
+                extractions.put(key.clone(), unm);
             }
             x
         });
@@ -738,9 +810,6 @@ impl Engine {
             for j in i..end {
                 let part = run.wait(j);
                 meter(&part, state, result, &mut metered);
-                if part.err.is_none() && part.result.drops.is_empty() && part.state.failed == 0 && !part.reused {
-                    self.extractions.put(keys[j].clone(), part.unmetered());
-                }
                 if let Some(ref e) = part.err {
                     fold_err = Some(e.clone());
                     extract_err = Some(e.clone());

@@ -28,10 +28,12 @@ pub(crate) const TIMELINE_MAX_TOKENS: usize = 8192;
 pub(crate) const DROP_ERRORS: usize = 3;
 pub(crate) const DROP_AFTER: Duration = Duration::from_secs(10 * 60);
 
-static AUTHOR_SESSION_HEADING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^Conversation #(\d+) on (\d{4}/\d{2}/\d{2})[^\n]*\n?").unwrap());
-static SESSION_HEADING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^Conversation (\S+) on (\d{4}/\d{2}/\d{2})[^\n]*\n?").unwrap());
+static AUTHOR_SESSION_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Conversation #([0-9]+) on ([0-9]{4}/[0-9]{2}/[0-9]{2})[^\n]*\n?").unwrap()
+});
+static SESSION_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Conversation ([^\t\n\f\r ]+) on ([0-9]{4}/[0-9]{2}/[0-9]{2})[^\n]*\n?").unwrap()
+});
 static LEXICAL_LATIN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[a-z0-9]+(?:[-_:][a-z0-9]+)*").unwrap());
 static LEXICAL_HAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Han}+").unwrap());
@@ -297,7 +299,12 @@ pub(crate) fn canonical_date_prefix(raw: &str) -> String {
     }
     let head = std::str::from_utf8(prefix).unwrap().replace('/', "-");
     let hb = head.as_bytes();
-    if hb[4] != b'-' || hb[7] != b'-' {
+    if hb[4] != b'-'
+        || hb[7] != b'-'
+        || !hb[..4].iter().all(|b| b.is_ascii_digit())
+        || !hb[5..7].iter().all(|b| b.is_ascii_digit())
+        || !hb[8..10].iter().all(|b| b.is_ascii_digit())
+    {
         return String::new();
     }
     if &head[..4] == "0000" || NaiveDate::parse_from_str(&head, "%Y-%m-%d").is_err() {
@@ -842,10 +849,25 @@ impl Engine {
         let target_set = target_source_set(&req.target_source_ids)?;
         let _guard = self.lock_timelines(ctx, &req.scope)?;
         let load_start = Instant::now();
-        let (mut state, mut token) = overlay.load_timelines(req.scope.clone())?;
-        if req.reset {
-            state = empty_timeline_state();
-        }
+        let (mut state, mut token) = match overlay.load_timelines(req.scope.clone()) {
+            Ok((st, tok)) => {
+                if req.reset {
+                    (empty_timeline_state(), tok)
+                } else {
+                    (st, tok)
+                }
+            }
+            Err(err) => {
+                if req.reset {
+                    let tok = overlay
+                        .load_timeline_token(req.scope.clone())
+                        .unwrap_or_default();
+                    (empty_timeline_state(), tok)
+                } else {
+                    return Err(err.into());
+                }
+            }
+        };
         state.mode = settings.mode.clone();
         if !state.source_processed.is_empty() || source_batch_ready(&state.pending) {
             store.reconcile_source_memory(req.scope.clone(), &mut state)?;
@@ -976,16 +998,22 @@ impl Engine {
         batch: &[PendingRecord],
         result: &mut ConsolidateResult,
     ) -> Result<(), ConsolidateError> {
-        let elapsed_secs = if state.first_model_error > 0 {
-            let first_time = UNIX_EPOCH + Duration::from_millis(state.first_model_error as u64);
-            self.now()
-                .duration_since(first_time)
+        let elapsed_str = if state.first_model_error != 0 {
+            let now_ms = self
+                .now()
+                .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_secs()
+                .as_millis() as i64;
+            format_go_rounded_seconds_from_ms(now_ms - state.first_model_error)
         } else {
-            0
+            let now_ms = self
+                .now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            format_go_rounded_seconds_from_ms(now_ms)
         };
-        let cause = format!("{} failed jobs over {}s", state.model_errors, elapsed_secs);
+        let cause = format!("{} failed jobs over {}", state.model_errors, elapsed_str);
         let parts: Vec<&[PendingRecord]> = if batch.len() > 1 {
             let half = (batch.len() + 1) / 2;
             vec![&batch[..half], &batch[half..]]
@@ -1324,6 +1352,26 @@ pub(crate) fn interleave_sort_pending_records(pending: &mut [PendingRecord]) {
         a.version.cmp(&b.version)
     });
     group_turns(pending);
+}
+
+pub(crate) fn format_go_rounded_seconds_from_ms(delta_ms: i64) -> String {
+    let neg = delta_ms < 0;
+    let abs_ms = delta_ms.unsigned_abs();
+    let secs = (abs_ms + 500) / 1000;
+    if secs == 0 {
+        return "0s".to_string();
+    }
+    let sign = if neg { "-" } else { "" };
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{sign}{h}h{m}m{s}s")
+    } else if m > 0 {
+        format!("{sign}{m}m{s}s")
+    } else {
+        format!("{sign}{s}s")
+    }
 }
 
 pub(crate) fn is_counted_error(ctx: &CallContext, err: &ConsolidateError) -> bool {

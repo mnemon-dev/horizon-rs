@@ -1,7 +1,7 @@
 use crate::engine::{format_consolidation_memory, Consolidation};
 use crate::fold::{
-    apply_reply_with, batch_section, extract_record_event_at, ground_extracted_date, next_batch,
-    readable, FoldSpec,
+    apply_reply_with, batch_section, canonical_date_prefix, extract_record_event_at,
+    format_go_rounded_seconds_from_ms, ground_extracted_date, next_batch, readable, FoldSpec,
 };
 use crate::interactions::{
     group_turns, join_turn, message_span, same_turn, standing_evidence, turn_group_end,
@@ -1774,4 +1774,431 @@ async fn test_lock_timelines_inside_tokio_runtime() {
         .lock_timelines(&ctx, &Scope::default())
         .expect("lock_timelines must never panic inside tokio runtime");
     drop(guard);
+}
+
+#[test]
+fn test_audit_oracle_extraction_key_sha256_parity() {
+    struct OracleCompleter;
+    impl Completer for OracleCompleter {
+        fn name(&self) -> Option<String> {
+            Some("openai:gpt-4.1-mini".to_string())
+        }
+        fn complete(
+            &self,
+            _ctx: &CallContext,
+            _system: &str,
+            _prompt: &str,
+        ) -> Result<(String, Usage), LlmError> {
+            Ok((
+                r#"{"events":[{"thread":"new: 杭州预算","date":"2026/11/29","text":"预算改成 1000 元","records":["r0"]}],"facts":[],"directives":[]}"#.to_string(),
+                Usage::default(),
+            ))
+        }
+    }
+
+    struct DeferJudge;
+    impl Decider for DeferJudge {
+        fn decide(
+            &self,
+            ctx: &CallContext,
+            state: &Value,
+            questions: &HashMap<String, Question>,
+        ) -> Result<(HashMap<String, f64>, Usage), LlmError> {
+            let ordered: BTreeMap<String, Question> =
+                questions.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            self.decide_ordered(ctx, state, &ordered)
+        }
+        fn decide_ordered(
+            &self,
+            _ctx: &CallContext,
+            _state: &Value,
+            _questions: &BTreeMap<String, Question>,
+        ) -> Result<(HashMap<String, f64>, Usage), LlmError> {
+            Err(LlmError::model_unavailable(
+                "deferred for oracle extraction key check",
+            ))
+        }
+    }
+
+    let run_case = |cfg: Config, positioned_doc: bool, content: &str| -> String {
+        let dir = TestDir::new();
+        let st = Arc::new(open_unified(dir.path(), false).expect("open_unified"));
+        let ov = Arc::new(open_overlay_for_store(&st, dir.path(), false).expect("open_overlay"));
+        let (kind, role, pos) = if positioned_doc {
+            (
+                "session".to_string(),
+                "user".to_string(),
+                Some(SessionPosition {
+                    session: "sess-1".to_string(),
+                    turn: "t1".to_string(),
+                    ordinal: 1,
+                }),
+            )
+        } else {
+            (String::new(), String::new(), None)
+        };
+        st.register_source(
+            Some(&ov),
+            RegisterSourceRequest {
+                spec: SourceSpec {
+                    id: "src-1".to_string(),
+                    name: "Source 1".to_string(),
+                    kind,
+                    format: "text".to_string(),
+                    writes: "replace".to_string(),
+                    consolidation: "background".to_string(),
+                    ..SourceSpec::default()
+                },
+                ..RegisterSourceRequest::default()
+            },
+        )
+        .expect("register_source");
+        st.put_source_document(&mut PutSourceDocumentRequest {
+            position: pos,
+            source_id: "src-1".to_string(),
+            id: "doc-1".to_string(),
+            role,
+            title: "Title <A> & B".to_string(),
+            content: content.to_string(),
+            event_at: "2026-10-14T14:31:37Z".to_string(),
+            ..PutSourceDocumentRequest::default()
+        })
+        .expect("put_source_document");
+
+        let mut initial = empty_timeline_state();
+        initial.memory = TimelineMemory {
+            threads: vec![Thread {
+                id: "T1".to_string(),
+                title: "杭州周末行程".to_string(),
+                ..Thread::default()
+            }],
+            events: vec![Event {
+                thread: "T1".to_string(),
+                date: "2026/11/28".to_string(),
+                text: "预算 1500 元".to_string(),
+                records: vec!["seed-r1".to_string()],
+                ..Event::default()
+            }],
+            ..TimelineMemory::default()
+        };
+        ov.save_timelines(Scope::default(), "", initial)
+            .expect("seed timelines");
+
+        let eng = Engine::new(
+            Some(st.clone()),
+            Some(ov),
+            Models {
+                consolidator: Some(Arc::new(OracleCompleter)),
+                judge: Some(Arc::new(DeferJudge)),
+                planner: None,
+            },
+            Some(cfg),
+        );
+        let (_, err) = eng.consolidate_outcome(
+            &CallContext::background(),
+            ConsolidateRequest {
+                defer_links: true,
+                ..ConsolidateRequest::default()
+            },
+        );
+        assert!(err.expect("expected deferred").is_link_deferred());
+        let (wdb, _) = st.aux_db(false).expect("aux_db").expect("aux_db some");
+        let key: String = wdb
+            .lock()
+            .query_row("SELECT cache_key FROM horizon_extractions LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .expect("read cache_key");
+        key
+    };
+
+    let mut cfg1 = Config {
+        mode: "layered".to_string(),
+        ..Config::default()
+    };
+    cfg1.normalize().unwrap();
+
+    let mut custom_roles = BTreeMap::new();
+    custom_roles.insert("user".to_string(), READ_FULL.to_string());
+    custom_roles.insert("tool".to_string(), READ_IGNORE.to_string());
+    let mut cfg3 = Config {
+        mode: "layered".to_string(),
+        read: Some(RoleReading::new(READ_EXCERPT, 120, custom_roles)),
+        ..Config::default()
+    };
+    cfg3.normalize().unwrap();
+
+    assert_eq!(
+        run_case(cfg1.clone(), false, "Primary DB port is 5432 in production."),
+        "1ad7408d43a8a8ca56377a934c35e251ddb04e86542f8d9d0eb66165cb3fdc00"
+    );
+    assert_eq!(
+        run_case(cfg1.clone(), true, "Hello world from positioned user turn."),
+        "7dc20cf276ba1753818fb4eb493878181e249475b08982ba85266916e05ba7ca"
+    );
+    assert_eq!(
+        run_case(cfg3, true, "Hello world with custom role reading."),
+        "d340ddaa413a5943b1475db4ef6188afbc4e8bf65677bc49709ac766cf21d269"
+    );
+    assert_eq!(
+        run_case(
+            cfg1,
+            false,
+            "HTML <tag> & > \u{2028} line-sep \u{2029} para-sep \x08 bs \x0c ff \"q\" 𠀀 中文"
+        ),
+        "2e198551142db57cd5e625b9cf7f5e0b6242156f739b74b6138276b6ffb7d959"
+    );
+
+    // Ensure escaped literal `\\b`, `\b`, `\f`, `\"`, and U+2028/U+2029 match Go 1.24 json.Marshal
+    let raw_literal = serde_json::to_string(&json!({"s": "path\\bin\\file\x08\x0c\"<>&\u{2028}\u{2029}"})).unwrap();
+    assert_eq!(
+        go_escape_json_html(&raw_literal),
+        r#"{"s":"path\\bin\\file\b\f\"\u003c\u003e\u0026\u2028\u2029"}"#
+    );
+}
+
+#[test]
+fn test_go_json_null_slices_and_maps_in_backfill_and_durable_extraction() {
+    let ctx = CallContext::background();
+    let dir = TestDir::new();
+    let st = Arc::new(open_unified(dir.path(), false).expect("open unified"));
+    let ov = Arc::new(open_overlay_for_store(&st, dir.path(), false).expect("open overlay"));
+
+    let mut seeded = empty_timeline_state();
+    seeded.memory = TimelineMemory {
+        threads: vec![
+            Thread {
+                id: "T1".to_string(),
+                title: "杭州周末行程".to_string(),
+                ..Thread::default()
+            },
+            Thread {
+                id: "T2".to_string(),
+                title: "杭州旅行预算调整".to_string(),
+                ..Thread::default()
+            },
+        ],
+        events: vec![
+            Event {
+                thread: "T1".to_string(),
+                date: "2026/11/28".to_string(),
+                text: "预算 1500 元".to_string(),
+                records: vec!["r1".to_string()],
+                ..Event::default()
+            },
+            Event {
+                thread: "T2".to_string(),
+                date: "2026/11/29".to_string(),
+                text: "预算改成 1000 元".to_string(),
+                records: vec!["r2".to_string()],
+                ..Event::default()
+            },
+        ],
+        ..TimelineMemory::default()
+    };
+
+    // Exact Go json.Marshal output when Facts, FactOrder, Directives, and Entities are nil
+    let go_null_batch_json = r#"{"threads":[{"id":"T2","title":"杭州旅行预算调整"}],"events":[{"thread":"T2","date":"2026/11/29","text":"预算改成 1000 元","records":["r2"],"entities":null}],"facts":null,"factOrder":null,"directives":null}"#;
+    ov.save_timelines_and_enqueue_backfills(
+        Some(&st),
+        Scope::default(),
+        "",
+        seeded,
+        &[LinkBackfillRecord {
+            extraction_key: "ext-go-nil-fields".to_string(),
+            source_id: "src-hz".to_string(),
+            records_json: r#"[{"id":"r2"}]"#.to_string(),
+            batch_memory_json: go_null_batch_json.to_string(),
+            status: "pending".to_string(),
+            reason: "jev_conservative_fallback".to_string(),
+            ..LinkBackfillRecord::default()
+        }],
+    )
+    .expect("enqueue go-style null backfill");
+
+    let eng = Engine {
+        store: Some(st.clone()),
+        overlay: Some(ov.clone()),
+        models: Models {
+            judge: Some(Arc::new(StubLinkDecider::new())),
+            ..Models::default()
+        },
+        config: Some(Config {
+            link_candidates: 8,
+            ..Config::default()
+        }),
+        ..Engine::default()
+    };
+    let res = eng
+        .backfill_degraded_links(&ctx, &Scope::default())
+        .expect("backfill go null batch");
+    assert_eq!(res.verified, 1);
+    assert_eq!(res.remaining, 0);
+    let (merged, _) = ov.load_timelines(Scope::default()).expect("load merged");
+    assert_eq!(merged.memory.threads.len(), 1);
+}
+
+#[test]
+fn test_consolidate_reset_recovers_from_corrupt_timelines_row() {
+    let ctx = CallContext::background();
+    let dir = TestDir::new();
+    let st = Arc::new(open_unified(dir.path(), false).expect("open unified"));
+    let ov = Arc::new(open_overlay_for_store(&st, dir.path(), false).expect("open overlay"));
+
+    ov.save_timelines(Scope::default(), "", empty_timeline_state())
+        .expect("seed timelines");
+
+    // Corrupt payload on disk so load_timelines fails digest/JSON verification
+    let (wdb, _) = st.aux_db(false).expect("aux_db").expect("aux_db some");
+    wdb.lock()
+        .execute("UPDATE timelines SET payload = '{corrupt'", [])
+        .expect("corrupt timelines row");
+
+    let mut cfg = Config {
+        mode: "layered".to_string(),
+        ..Config::default()
+    };
+    cfg.normalize().unwrap();
+    let eng = Engine::new(
+        Some(st),
+        Some(ov.clone()),
+        Models {
+            consolidator: Some(Arc::new(FakeCompleter {
+                func: Box::new(|_, _| {
+                    Ok((
+                        r#"{"events":[],"facts":[],"directives":[]}"#.to_string(),
+                        Usage::default(),
+                    ))
+                }),
+            })),
+            judge: Some(Arc::new(StubLinkDecider::new())),
+            planner: None,
+        },
+        Some(cfg),
+    );
+
+    assert!(
+        eng.consolidate(&ctx, ConsolidateRequest::default()).is_err(),
+        "expected non-reset consolidate to fail on corrupt timeline"
+    );
+
+    eng.consolidate(
+        &ctx,
+        ConsolidateRequest {
+            reset: true,
+            ..ConsolidateRequest::default()
+        },
+    )
+    .expect("reset: true must recover from corrupt timeline");
+
+    let (recovered, tok) = ov
+        .load_timelines(Scope::default())
+        .expect("recovered timelines must load cleanly");
+    assert!(!tok.is_empty());
+    assert_eq!(recovered.mode, "layered");
+}
+
+#[test]
+fn test_fold_dropping_go_duration_string_and_canonical_date_signs() {
+    assert_eq!(canonical_date_prefix("+026-02-01"), "");
+    assert_eq!(canonical_date_prefix("-026-02-01"), "");
+    assert_eq!(canonical_date_prefix("2026-02-01"), "2026-02-01");
+
+    assert_eq!(format_go_rounded_seconds_from_ms(0), "0s");
+    assert_eq!(format_go_rounded_seconds_from_ms(499), "0s");
+    assert_eq!(format_go_rounded_seconds_from_ms(500), "1s");
+    assert_eq!(format_go_rounded_seconds_from_ms(45_000), "45s");
+    assert_eq!(format_go_rounded_seconds_from_ms(600_000), "10m0s");
+    assert_eq!(format_go_rounded_seconds_from_ms(3_723_499), "1h2m3s");
+    assert_eq!(format_go_rounded_seconds_from_ms(3_723_500), "1h2m4s");
+
+    let eng = Engine::default();
+    let fixed_now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_600_000);
+    eng.set_clock(Arc::new(move || fixed_now));
+    let mut state = empty_timeline_state();
+    state.model_errors = 3;
+    state.first_model_error = 1_000_000; // 600,000 ms = 10m0s earlier
+    let mut res = ConsolidateResult::default();
+    let job = FoldJob::new(false, false);
+    let spec = FoldSpec {
+        system: String::new(),
+        prompt: Arc::new(|_, b| batch_section("h", b)),
+        entities: false,
+        untitled: String::new(),
+    };
+    let failing_model = FakeCompleter {
+        func: Box::new(|_, _| Err(LlmError::plain("502 upstream"))),
+    };
+    eng.fold_dropping(
+        &CallContext::background(),
+        &job,
+        &failing_model,
+        &spec,
+        &mut state,
+        &[PendingRecord {
+            id: "r1".to_string(),
+            text: "hello".to_string(),
+            ..PendingRecord::default()
+        }],
+        &mut res,
+    )
+    .expect("fold_dropping drops after 3 errors over 10m0s");
+    assert_eq!(res.drops.len(), 1);
+    assert!(
+        res.drops[0]
+            .reason
+            .contains("model error after 3 failed jobs over 10m0s:"),
+        "unexpected drop reason: {}",
+        res.drops[0].reason
+    );
+}
+
+#[test]
+fn test_in_memory_extraction_cache_survives_early_abort_with_parallel_1() {
+    let ctx = CallContext::background();
+    let eng = Engine {
+        config: Some(Config::default()),
+        ..Engine::default()
+    };
+    let b0 = vec![PendingRecord {
+        id: "b0".to_string(),
+        text: "first batch".to_string(),
+        ..PendingRecord::default()
+    }];
+    let b1 = vec![PendingRecord {
+        id: "b1".to_string(),
+        text: "second cached batch".to_string(),
+        ..PendingRecord::default()
+    }];
+    let ok_model: Arc<dyn Completer> = Arc::new(FakeCompleter {
+        func: Box::new(|_, _| {
+            Ok((
+                r#"{"events":[{"thread":"new: cached","text":"ok","records":["r0"]}],"facts":[],"directives":[]}"#.to_string(),
+                Usage::default(),
+            ))
+        }),
+    });
+    let state = empty_timeline_state();
+    let job = Arc::new(FoldJob::new(false, false));
+
+    // Populate in-memory extraction cache for b1
+    let (seed_run, _) = eng.extract_batches(&ctx, &job, ok_model, &state, &[b1.clone()], 1);
+    assert!(seed_run.wait(0).err.is_none());
+    seed_run.stop();
+    assert_eq!(eng.kept_extractions_count(), 1);
+
+    // Run [b0, b1] with parallel=1 where b0 fails with BudgetCap (aborts before b1 starts)
+    let abort_model: Arc<dyn Completer> = Arc::new(FakeCompleter {
+        func: Box::new(|_, _| Err(LlmError::budget_cap())),
+    });
+    let (abort_run, _) =
+        eng.extract_batches(&ctx, &job, abort_model, &state, &[b0, b1], 1);
+    assert!(abort_run.wait(0).err.as_ref().unwrap().is_budget_cap());
+    abort_run.stop();
+
+    assert_eq!(
+        eng.kept_extractions_count(),
+        1,
+        "b1 must remain in ExtractionCache when worker halts on b0"
+    );
 }
