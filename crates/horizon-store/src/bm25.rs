@@ -388,9 +388,23 @@ struct Bm25Posting {
 }
 
 pub struct BM25Index {
-    lengths: Vec<usize>,
+    lengths: Vec<u32>,
     postings: HashMap<String, Vec<Bm25Posting>>,
     average: f64,
+}
+
+#[derive(Default)]
+struct Bm25Scratch {
+    stamp: Vec<u32>,
+    scores: Vec<f64>,
+    scaled: Vec<f64>,
+    touched: Vec<u32>,
+    gen: u32,
+}
+
+thread_local! {
+    static BM25_SCRATCH: std::cell::RefCell<Bm25Scratch> =
+        std::cell::RefCell::new(Bm25Scratch::default());
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -474,7 +488,7 @@ pub fn bm25_top(texts: &[String], query: &str, limit: usize) -> Vec<usize> {
 
 impl BM25Index {
     pub fn new(texts: &[String]) -> Self {
-        let mut lengths = vec![0usize; texts.len()];
+        let mut lengths = vec![0u32; texts.len()];
         let mut postings: HashMap<String, Vec<Bm25Posting>> =
             HashMap::with_capacity((texts.len() * 8 + 8).min(4096));
         let mut total = 0usize;
@@ -494,7 +508,7 @@ impl BM25Index {
                     postings.insert(token.to_string(), vec![Bm25Posting { doc: doc_id, tf: 1 }]);
                 }
             });
-            lengths[i] = len;
+            lengths[i] = len.min(u32::MAX as usize) as u32;
             total += len;
         }
 
@@ -515,12 +529,12 @@ impl BM25Index {
         if limit == 0 || self.lengths.is_empty() {
             return Vec::new();
         }
-        let n = self.lengths.len() as f64;
+        let num_docs = self.lengths.len();
+        let n = num_docs as f64;
         let q_tokens = lexical_tokens(query);
         let mut seen = HashSet::with_capacity(q_tokens.len());
         let mut term_lists: Vec<&[Bm25Posting]> = Vec::new();
         let mut idfs: Vec<f64> = Vec::new();
-        let mut potential = 0usize;
 
         for token in q_tokens {
             if seen.insert(token.clone()) {
@@ -529,7 +543,6 @@ impl BM25Index {
                         let count = list.len() as f64;
                         term_lists.push(list.as_slice());
                         idfs.push(js_log(1.0 + (n - count + 0.5) / (count + 0.5)));
-                        potential += list.len();
                     }
                 }
             }
@@ -539,43 +552,50 @@ impl BM25Index {
         }
 
         let average = self.average;
-        let mut hits: Vec<Bm25Hit>;
-        if potential < self.lengths.len() / 4 {
-            let mut scores: HashMap<u32, f64> = HashMap::with_capacity(potential);
+        let mut hits: Vec<Bm25Hit> = BM25_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            if sc.stamp.len() < num_docs {
+                sc.stamp.resize(num_docs, 0);
+                sc.scores.resize(num_docs, 0.0);
+                sc.scaled.resize(num_docs, 0.0);
+            }
+            sc.gen = sc.gen.wrapping_add(1);
+            if sc.gen == 0 {
+                sc.stamp.fill(0);
+                sc.gen = 1;
+            }
+            let gen = sc.gen;
+            sc.touched.clear();
+
             for (t_idx, list) in term_lists.iter().enumerate() {
                 let idf = idfs[t_idx];
                 for p in *list {
+                    let idx = p.doc as usize;
                     let tf = p.tf as f64;
-                    let scaled = 1.2 * (0.25 + 0.75 * (self.lengths[p.doc as usize] as f64) / average);
-                    *scores.entry(p.doc).or_insert(0.0) += idf * (tf * 2.2) / (tf + scaled);
+                    let doc_scaled = if sc.stamp[idx] == gen {
+                        sc.scaled[idx]
+                    } else {
+                        sc.stamp[idx] = gen;
+                        let s = 1.2 * (0.25 + 0.75 * (self.lengths[idx] as f64) / average);
+                        sc.scaled[idx] = s;
+                        sc.scores[idx] = 0.0;
+                        sc.touched.push(p.doc);
+                        s
+                    };
+                    sc.scores[idx] += idf * (tf * 2.2) / (tf + doc_scaled);
                 }
             }
-            hits = Vec::with_capacity(scores.len());
-            for (doc_idx, score) in scores {
+
+            let mut out = Vec::with_capacity(sc.touched.len());
+            for &doc_u32 in &sc.touched {
+                let idx = doc_u32 as usize;
+                let score = sc.scores[idx];
                 if score > 0.0 {
-                    hits.push(Bm25Hit {
-                        i: doc_idx as usize,
-                        score,
-                    });
+                    out.push(Bm25Hit { i: idx, score });
                 }
             }
-        } else {
-            let mut scores = vec![0.0f64; self.lengths.len()];
-            for (t_idx, list) in term_lists.iter().enumerate() {
-                let idf = idfs[t_idx];
-                for p in *list {
-                    let tf = p.tf as f64;
-                    let scaled = 1.2 * (0.25 + 0.75 * (self.lengths[p.doc as usize] as f64) / average);
-                    scores[p.doc as usize] += idf * (tf * 2.2) / (tf + scaled);
-                }
-            }
-            hits = Vec::with_capacity(self.lengths.len().min(potential));
-            for (doc_idx, score) in scores.into_iter().enumerate() {
-                if score > 0.0 {
-                    hits.push(Bm25Hit { i: doc_idx, score });
-                }
-            }
-        }
+            out
+        });
 
         if hits.len() > limit {
             top_bm25_hits(&mut hits, limit);
@@ -702,7 +722,35 @@ impl Store {
         }
         let match_expr = terms.join(" OR ");
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
+        if limit > 0 {
+            let mut stmt = conn.prepare_cached(
+                "SELECT rowid FROM lexical_fts WHERE lexical_fts MATCH ?1 ORDER BY bm25(lexical_fts), rowid LIMIT ?2",
+            )?;
+            let mut sql_limit = limit.saturating_add(64).max(limit.saturating_mul(2));
+            loop {
+                let mut rows = stmt.query(params![&match_expr, sql_limit as i64])?;
+                let mut ids = Vec::with_capacity(limit);
+                let mut fetched = 0usize;
+                while let Some(row) = rows.next()? {
+                    fetched += 1;
+                    let version: i64 = row.get(0)?;
+                    if let Some(&idx) = v.wanted.get(&version) {
+                        ids.push(v.docs[idx].id.clone());
+                        if ids.len() == limit {
+                            return Ok(Some(ids));
+                        }
+                    }
+                }
+                if fetched < sql_limit {
+                    return Ok(Some(ids));
+                }
+                if sql_limit >= 65_536 {
+                    break;
+                }
+                sql_limit = sql_limit.saturating_mul(8);
+            }
+        }
+        let mut stmt = conn.prepare_cached(
             "SELECT rowid FROM lexical_fts WHERE lexical_fts MATCH ?1 ORDER BY bm25(lexical_fts), rowid",
         )?;
         let mut rows = stmt.query(params![match_expr])?;

@@ -2202,3 +2202,215 @@ fn test_in_memory_extraction_cache_survives_early_abort_with_parallel_1() {
         "b1 must remain in ExtractionCache when worker halts on b0"
     );
 }
+
+#[test]
+fn test_bm25_inverted_index_differential_parity_n_1_10_100() {
+    fn reference_bm25_top(docs: &[String], query: &str, k: usize) -> Vec<usize> {
+        if docs.is_empty() || k == 0 {
+            return Vec::new();
+        }
+        let tokenized: Vec<Vec<String>> = docs.iter().map(|d| crate::fold::lexical_tokens(d)).collect();
+        let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut total = 0usize;
+        for doc in &tokenized {
+            total += doc.len();
+            let mut seen = std::collections::HashSet::new();
+            for tok in doc {
+                if seen.insert(tok.clone()) {
+                    *df.entry(tok.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let avg = (total as f64) / ((docs.len().max(1)) as f64);
+        let avg = if avg <= 0.0 { 1.0 } else { avg };
+
+        let q_raw = crate::fold::lexical_tokens(query);
+        let mut q_seen = std::collections::HashSet::new();
+        let mut q_toks = Vec::new();
+        for tok in q_raw {
+            if q_seen.insert(tok.clone()) {
+                q_toks.push(tok);
+            }
+        }
+        if q_toks.is_empty() {
+            return Vec::new();
+        }
+        let n_docs = docs.len() as f64;
+        let mut hits: Vec<(usize, f64)> = Vec::new();
+        for (idx, doc) in tokenized.iter().enumerate() {
+            if doc.is_empty() {
+                continue;
+            }
+            let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            for t in doc {
+                *counts.entry(t.as_str()).or_insert(0) += 1;
+            }
+            let doc_len = doc.len() as f64;
+            let mut score = 0.0f64;
+            for tok in &q_toks {
+                let tf = *counts.get(tok.as_str()).unwrap_or(&0);
+                if tf == 0 {
+                    continue;
+                }
+                let doc_freq = *df.get(tok.as_str()).unwrap_or(&0) as f64;
+                let idf = horizon_store::js_log(1.0 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5));
+                let tf_f = tf as f64;
+                score += idf * (tf_f * 2.2) / (tf_f + 1.2 * (0.25 + 0.75 * doc_len / avg));
+            }
+            if score > 0.0 {
+                hits.push((idx, score));
+            }
+        }
+        hits.sort_by(|a, b| {
+            if a.1 != b.1 {
+                b.1.total_cmp(&a.1)
+            } else {
+                a.0.to_string().cmp(&b.0.to_string())
+            }
+        });
+        hits.truncate(k);
+        hits.into_iter().map(|(i, _)| i).collect()
+    }
+
+    for n in [1usize, 10, 100, 120] {
+        let mut docs = Vec::with_capacity(n);
+        for i in 0..n {
+            // Craft multi-digit index ties (e.g. 1, 2, 10, 11, 20, 100) + CJK + mixed lengths
+            let bucket = match i {
+                1 | 2 | 10 | 11 | 20 | 100 => "shared tiebreaker token 记忆检索",
+                _ if i % 7 == 0 => "alpha beta gamma horizon sqlite wal",
+                _ if i % 3 == 0 => "beta delta consolidation 线程归并 alpha",
+                _ => "epsilon zeta unrelated filler document words",
+            };
+            docs.push(bucket.to_string());
+        }
+        let idx = crate::fold::BM25Index::new(&docs);
+        for query in [
+            "",
+            "   ",
+            "shared tiebreaker 记忆检索",
+            "gamma alpha beta alpha",
+            "线程归并 sqlite missing_token",
+            "nonexistent_xyz",
+        ] {
+            for k in [0usize, 1, 3, 8, 50, 150] {
+                let expected = reference_bm25_top(&docs, query, k);
+                let got_idx = idx.top(query, k);
+                let got_oneshot = crate::fold::bm25_top(&docs, query, k);
+                assert_eq!(got_idx, expected, "BM25Index mismatch for n={n}, q={query:?}, k={k}");
+                assert_eq!(got_oneshot, expected, "bm25_top mismatch for n={n}, q={query:?}, k={k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_apply_maintenance_in_place_rollback_preserves_timeline_memory() {
+    let mut state = empty_timeline_state();
+    let tid = state.memory.allocate_thread_id();
+    state.memory.threads.push(horizon_store::Thread {
+        id: tid.clone(),
+        title: "Existing thread".to_string(),
+        origin_record: "src:r0".to_string(),
+    });
+    state.memory.events.push(horizon_store::Event {
+        thread: tid.clone(),
+        date: "2026-03-01".to_string(),
+        text: "Initial event".to_string(),
+        records: vec!["src:r0".to_string()],
+        ..Default::default()
+    });
+    state.memory.fact_order.push("user.lang".to_string());
+    state.memory.facts.insert(
+        "user.lang".to_string(),
+        vec![horizon_store::FactValue {
+            value: "Rust".to_string(),
+            date: "2026-03-01".to_string(),
+            thread: tid.clone(),
+            records: vec!["src:r0".to_string()],
+            ..Default::default()
+        }],
+    );
+
+    let raw_doc = "hello world maintenance witness";
+    let sha = horizon_safety::sha256_hex(raw_doc);
+    let doc_identity = horizon_store::source_document_identity("src", "doc-1");
+    let pending = vec![PendingRecord {
+        id: format!("{doc_identity}#p1"),
+        source_id: "src".to_string(),
+        event_at: "2026-03-02T00:00:00Z".to_string(),
+        text: format!("user: {raw_doc}"),
+        span: Some(horizon_store::MessageSpan {
+            position: horizon_store::SessionPosition {
+                session: "s1".to_string(),
+                turn: "t1".to_string(),
+                ordinal: 1,
+            },
+            message: doc_identity,
+            sha256: sha.clone(),
+            role: "user".to_string(),
+            start: 0,
+            end: raw_doc.len(),
+            part: 1,
+            parts: 1,
+        }),
+        ..PendingRecord::default()
+    }];
+    state.pending = pending.clone();
+    let snapshot_before = state.clone();
+
+    // Multi-change plan where changes 0..3 mutate threads/events/facts/directives, and change 4 fails
+    let bad_plan = crate::maintenance::Maintenance {
+        evidence: vec![crate::maintenance::Witness {
+            source: "src".to_string(),
+            document: "doc-1".to_string(),
+            hash: sha,
+            start: 0,
+            end: raw_doc.len() as isize,
+        }],
+        changes: vec![
+            crate::maintenance::Change {
+                kind: "event".to_string(),
+                thread: "new:alpha".to_string(),
+                title: "New thread".to_string(),
+                text: "Added event on new thread".to_string(),
+                evidence: vec![0],
+                ..Default::default()
+            },
+            crate::maintenance::Change {
+                kind: "fact".to_string(),
+                key: "user.lang".to_string(),
+                text: "Rust 2024".to_string(),
+                thread: tid,
+                evidence: vec![0],
+                ..Default::default()
+            },
+            crate::maintenance::Change {
+                kind: "fact".to_string(),
+                key: "user.editor".to_string(),
+                text: "Neovim".to_string(),
+                thread: "new:alpha".to_string(),
+                evidence: vec![0],
+                ..Default::default()
+            },
+            crate::maintenance::Change {
+                kind: "directive".to_string(),
+                text: "hello world".to_string(),
+                evidence: vec![0],
+                ..Default::default()
+            },
+            crate::maintenance::Change {
+                kind: "event".to_string(),
+                thread: "T999_NONEXISTENT".to_string(),
+                text: "Fails mid-plan".to_string(),
+                evidence: vec![0],
+                ..Default::default()
+            },
+        ],
+    };
+
+    let err = crate::maintenance::apply_maintenance(&mut state, &pending, &bad_plan);
+    assert!(err.is_err(), "expected invalid thread T999_NONEXISTENT to fail");
+    assert_eq!(state.memory, snapshot_before.memory);
+    assert_eq!(state.pending.len(), snapshot_before.pending.len());
+}

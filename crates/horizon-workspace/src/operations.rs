@@ -8,6 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Request};
 use axum::http::StatusCode;
 use axum::response::Response;
+use chrono::{SecondsFormat, Utc};
 use horizon_llm::{
     release_step_hold, reserve_step_hold, settle_step_hold, with_step_hold, CallContext,
     Completer, Decider, LlmError, Models, Provider, Question, Reasoning, FLAG_MODEL_UNAVAILABLE,
@@ -17,11 +18,11 @@ use horizon_safety::Usage;
 use horizon_store::{
     encode_request_digest, match_request_digest, normalize_step_kind, public_request_digest,
     EmbedHookFn, OperationStatus, OperationStep, Store, StoreError, StoreResult, WriteReceipt,
-    OP_STATE_FAILED, OP_STATE_SUCCEEDED, OP_STATE_UNKNOWN, STEP_STATE_PREPARED, TARGET_LITE_ADD,
-    TARGET_LITE_SEARCH, TARGET_SOURCE_SEARCH, TARGET_VIEW_BUILD,
+    OP_STATE_FAILED, OP_STATE_RUNNING, OP_STATE_SUCCEEDED, OP_STATE_UNKNOWN, STEP_STATE_PREPARED,
+    TARGET_LITE_ADD, TARGET_LITE_SEARCH, TARGET_SOURCE_SEARCH, TARGET_VIEW_BUILD,
 };
 use parking_lot::{Condvar, Mutex};
-use rusqlite::Transaction;
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
@@ -30,6 +31,7 @@ use crate::error::{
     op_security_fence_from_err, redact_reason_from_payload, write_json, write_operation_error,
     WorkspaceError,
 };
+use crate::lite::insert_operation_row_in_tx;
 use crate::logs::LogLevel;
 use crate::middleware::{new_request_id, Gate};
 use crate::private_files::decode_strict;
@@ -451,16 +453,26 @@ pub struct OpFlightState {
 pub struct OpFlight {
     pub user_key: String,
     pub op_id: String,
+    pub target_kind: String,
+    pub target_id: String,
     pub encoded_digest: String,
     pub state: Mutex<OpFlightState>,
     pub cv: Condvar,
 }
 
 impl OpFlight {
-    fn new(user_key: String, op_id: String, encoded_digest: String) -> Arc<Self> {
+    fn new(
+        user_key: String,
+        op_id: String,
+        target_kind: String,
+        target_id: String,
+        encoded_digest: String,
+    ) -> Arc<Self> {
         Arc::new(Self {
             user_key,
             op_id,
+            target_kind,
+            target_id,
             encoded_digest,
             state: Mutex::new(OpFlightState {
                 done: false,
@@ -470,6 +482,25 @@ impl OpFlight {
             }),
             cv: Condvar::new(),
         })
+    }
+
+    pub(crate) fn new_arc(
+        user_key: String,
+        op_id: String,
+        target_kind: String,
+        target_id: String,
+        encoded_digest: String,
+    ) -> Arc<Self> {
+        Self::new(user_key, op_id, target_kind, target_id, encoded_digest)
+    }
+
+    pub(crate) fn record_outcome_pub(
+        &self,
+        result_json: Vec<u8>,
+        status: OperationStatus,
+        err: Option<&WorkspaceError>,
+    ) {
+        self.record_outcome(result_json, status, err);
     }
 
     fn record_outcome(
@@ -899,7 +930,13 @@ impl Server {
             if let Some(f) = g.get(&flight_key) {
                 Some(Arc::clone(f))
             } else {
-                let f = OpFlight::new(user.key().to_string(), op_id.clone(), encoded_digest.clone());
+                let f = OpFlight::new(
+                    user.key().to_string(),
+                    op_id.clone(),
+                    target_kind.to_string(),
+                    target_id.to_string(),
+                    encoded_digest.clone(),
+                );
                 g.insert(flight_key.clone(), Arc::clone(&f));
                 None
             }
@@ -942,10 +979,13 @@ impl Server {
             self.active_ops.lock().remove(&flight_key);
             let mut aborted_status = None;
             if aborted {
-                if !self.config.disable_recovery {
-                    let _ = store.recover_operations(&self.active_tenant_op_ids(user.key()));
+                let rec_res = if !self.config.disable_recovery {
+                    store.recover_operations(&self.active_tenant_op_ids(user.key()))
                 } else {
-                    let _ = store.recover_single_operation(&op_id_for_finish);
+                    store.recover_single_operation(&op_id_for_finish)
+                };
+                if rec_res.is_err() {
+                    user.mark_needs_op_recovery();
                 }
                 aborted_status = store.get_operation(&op_id_for_finish).ok();
             }
@@ -960,8 +1000,13 @@ impl Server {
             res
         };
 
-        if !self.config.disable_recovery {
-            let _ = store.recover_operations(&self.active_tenant_op_ids_except(user.key(), &op_id));
+        if !self.config.disable_recovery && user.take_needs_op_recovery() {
+            if store
+                .recover_operations(&self.active_tenant_op_ids_except(user.key(), &op_id))
+                .is_err()
+            {
+                user.mark_needs_op_recovery();
+            }
         }
 
         let (existing, created) = match store.create_or_get_operation(
@@ -1183,6 +1228,305 @@ impl Server {
         finish_flight(false, Ok((captured_raw, captured_status)))
     }
 
+    /// Fast single-transaction execution for deterministic local operations with zero external
+    /// model steps (e.g. `POST /v1/maintain`), collapsing `create_or_get_operation` and
+    /// `complete_operation_tx` into a single SQLite WAL commit on the happy path while preserving
+    /// 100% identical replay, target-lock, and error persistence semantics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_local_operation_single_tx<T, F>(
+        self: &Arc<Self>,
+        ctx: &CallContext,
+        user: &Arc<UserEntry>,
+        explicit_op_id: &str,
+        client_digest: &str,
+        canonical_payload: &T,
+        target_kind: &str,
+        target_id: &str,
+        enforce_target_lock: bool,
+        gate_kind: &str,
+        gate: Option<&Gate>,
+        run: F,
+    ) -> Result<(Vec<u8>, OperationStatus), WorkspaceError>
+    where
+        T: Serialize,
+        F: FnOnce(&CallContext, &Arc<OpRunner>) -> Result<(OpResultValue, String), WorkspaceError>,
+    {
+        let mut op_id = explicit_op_id.trim().to_string();
+        if op_id.is_empty() {
+            op_id = format!("op_auto_{}", new_request_id());
+        }
+        if op_id.len() > 256 || client_digest.len() > 512 {
+            return Err(WorkspaceError::Invalid(
+                "invalid opId or requestDigest".to_string(),
+            ));
+        }
+        let encoded_digest =
+            encode_request_digest(client_digest, &canonical_request_digest(canonical_payload));
+        let flight_key = format!("{}\0{}", user.key(), op_id);
+
+        enum FlightCheck {
+            Inserted(Arc<OpFlight>),
+            Existing(Arc<OpFlight>),
+            TargetInProgress,
+        }
+
+        let check = {
+            let mut g = self.active_ops.lock();
+            if let Some(f) = g.get(&flight_key) {
+                FlightCheck::Existing(Arc::clone(f))
+            } else if enforce_target_lock
+                && !target_id.is_empty()
+                && g.values().any(|f| {
+                    f.user_key == user.key()
+                        && f.target_kind == target_kind
+                        && f.target_id == target_id
+                        && f.op_id != op_id
+                })
+            {
+                FlightCheck::TargetInProgress
+            } else {
+                let f = OpFlight::new(
+                    user.key().to_string(),
+                    op_id.clone(),
+                    target_kind.to_string(),
+                    target_id.to_string(),
+                    encoded_digest.clone(),
+                );
+                g.insert(flight_key.clone(), Arc::clone(&f));
+                FlightCheck::Inserted(f)
+            }
+        };
+
+        let flight = match check {
+            FlightCheck::TargetInProgress => {
+                return Err(WorkspaceError::Store(StoreError::TargetOperationInProgress));
+            }
+            FlightCheck::Existing(f) => {
+                if !match_request_digest(&f.encoded_digest, &encoded_digest) {
+                    return Err(WorkspaceError::Store(StoreError::OpDigestMismatch));
+                }
+                let mut g = f.state.lock();
+                while !g.done {
+                    if let Some(c_err) = ctx.err() {
+                        return Err(WorkspaceError::Llm(c_err));
+                    }
+                    f.cv.wait_for(&mut g, Duration::from_millis(20));
+                }
+                if let Some(err) = f.reconstruct_err(&g) {
+                    return Err(err);
+                }
+                return Ok((g.result_json.clone(), g.status.clone()));
+            }
+            FlightCheck::Inserted(f) => f,
+        };
+
+        let store = user.store();
+        let finish_flight = |res: Result<(Vec<u8>, OperationStatus), WorkspaceError>|
+         -> Result<(Vec<u8>, OperationStatus), WorkspaceError> {
+            self.active_ops.lock().remove(&flight_key);
+            match &res {
+                Ok((raw, st)) => flight.record_outcome(raw.clone(), st.clone(), None),
+                Err(e) => flight.record_outcome(Vec::new(), OperationStatus::default(), Some(e)),
+            }
+            res
+        };
+
+        if !self.config.disable_recovery && user.take_needs_op_recovery() {
+            if store
+                .recover_operations(&self.active_tenant_op_ids_except(user.key(), &op_id))
+                .is_err()
+            {
+                user.mark_needs_op_recovery();
+            }
+        }
+
+        // Fast lock-free reader checks for replay / receipt collision / running target lock.
+        match store.get_operation(&op_id) {
+            Ok(existing) => {
+                if existing.target_kind != target_kind
+                    || !match_request_digest(existing.raw_request_digest(), &encoded_digest)
+                {
+                    return finish_flight(Err(WorkspaceError::Store(StoreError::OpDigestMismatch)));
+                }
+                match existing.state.as_str() {
+                    OP_STATE_UNKNOWN => {
+                        return finish_flight(Err(WorkspaceError::OpUnknown {
+                            op_id,
+                            status: existing,
+                        }));
+                    }
+                    OP_STATE_SUCCEEDED => {
+                        if existing.result_json.trim().is_empty() {
+                            return finish_flight(Err(WorkspaceError::OpSucceededMissingResult {
+                                op_id,
+                                status: existing,
+                            }));
+                        }
+                        let raw = existing.result_json.as_bytes().to_vec();
+                        return finish_flight(Ok((raw, existing)));
+                    }
+                    OP_STATE_FAILED => {
+                        return finish_flight(Err(WorkspaceError::OpFailedReplay {
+                            op_id,
+                            status: existing,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) if e.is_op_not_found() => {}
+            Err(e) => return finish_flight(Err(WorkspaceError::Store(e))),
+        }
+
+        match store.lookup_write_receipt(&op_id) {
+            Ok(Some(rec)) => {
+                if !(rec.action == TARGET_LITE_ADD
+                    && target_kind == TARGET_LITE_ADD
+                    && match_request_digest(&rec.request_digest, &encoded_digest))
+                {
+                    return finish_flight(Err(WorkspaceError::Store(StoreError::OpDigestMismatch)));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return finish_flight(Err(WorkspaceError::Store(e))),
+        }
+
+        if enforce_target_lock && !target_id.is_empty() {
+            if let Ok(Some(running)) = store.latest_target_operation(target_kind, target_id) {
+                if running.state == OP_STATE_RUNNING && running.op_id != op_id {
+                    return finish_flight(Err(WorkspaceError::Store(
+                        StoreError::TargetOperationInProgress,
+                    )));
+                }
+            }
+        }
+
+        let _permit = match self.acquire_gate_slot_sync(ctx, gate_kind, gate) {
+            Ok(p) => p,
+            Err(e) => {
+                if store
+                    .create_or_get_operation(
+                        OperationStatus {
+                            op_id: op_id.clone(),
+                            target_kind: target_kind.to_string(),
+                            target_id: target_id.to_string(),
+                            request_digest: encoded_digest,
+                            ..Default::default()
+                        },
+                        enforce_target_lock,
+                    )
+                    .is_ok()
+                {
+                    let _ = store.finish_operation_failed_or_unknown(&op_id, false, &e.to_string());
+                }
+                return finish_flight(Err(e));
+            }
+        };
+
+        let runner = OpRunner::new(op_id.clone(), Arc::clone(&store), None);
+        let op_ctx = with_op_runner(ctx, &runner);
+        let (res_val, res_ver) = match run(&op_ctx, &runner) {
+            Ok(pair) => pair,
+            Err(run_err) => {
+                let is_unknown = runner.is_unknown() || run_err.is_op_unknown();
+                if store
+                    .create_or_get_operation(
+                        OperationStatus {
+                            op_id: op_id.clone(),
+                            target_kind: target_kind.to_string(),
+                            target_id: target_id.to_string(),
+                            request_digest: encoded_digest,
+                            ..Default::default()
+                        },
+                        enforce_target_lock,
+                    )
+                    .is_ok()
+                {
+                    let _ = store.finish_operation_failed_or_unknown(
+                        &op_id,
+                        is_unknown,
+                        &run_err.to_string(),
+                    );
+                }
+                if is_unknown {
+                    let st = store.get_operation(&op_id).unwrap_or_else(|_| OperationStatus {
+                        op_id: op_id.clone(),
+                        state: OP_STATE_UNKNOWN.to_string(),
+                        ..Default::default()
+                    });
+                    return finish_flight(Err(WorkspaceError::OpUnknown { op_id, status: st }));
+                }
+                return finish_flight(Err(run_err));
+            }
+        };
+
+        let watermarks = runner.watermarks_clone();
+        let op_id_tx = op_id.clone();
+        let tk_tx = target_kind.to_string();
+        let tid_tx = target_id.to_string();
+        let digest_tx = encoded_digest.clone();
+
+        let commit_res = store.complete_operation_tx(
+            &op_id,
+            &res_ver,
+            watermarks.as_ref(),
+            Some(move |tx: &Transaction<'_>| -> StoreResult<()> {
+                let exists: Option<String> = tx
+                    .prepare_cached("SELECT state FROM operations WHERE op_id = ?1")?
+                    .query_row(params![op_id_tx], |r| r.get(0))
+                    .optional()?;
+                if exists.is_none() {
+                    if enforce_target_lock && !tid_tx.is_empty() {
+                        let running_op: Option<String> = tx
+                            .prepare_cached(
+                                "SELECT op_id FROM operations WHERE target_kind = ?1 AND target_id = ?2 AND state = ?3 LIMIT 1",
+                            )?
+                            .query_row(params![tk_tx, tid_tx, OP_STATE_RUNNING], |r| r.get(0))
+                            .optional()?;
+                        if let Some(r_id) = running_op {
+                            if !r_id.is_empty() && r_id != op_id_tx {
+                                return Err(StoreError::TargetOperationInProgress);
+                            }
+                        }
+                    }
+                    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+                    insert_operation_row_in_tx(
+                        tx,
+                        &op_id_tx,
+                        &tk_tx,
+                        &tid_tx,
+                        &digest_tx,
+                        OP_STATE_RUNNING,
+                        "",
+                        "",
+                        &now,
+                    )?;
+                }
+                Ok(())
+            }),
+            move |st| {
+                let val = match res_val {
+                    OpResultValue::Value(v) => v,
+                    OpResultValue::Builder(b) => b(st),
+                };
+                let raw = serde_json::to_string(&val)?;
+                if raw.trim().is_empty() {
+                    return Err(StoreError::other(
+                        "complete operation produced empty resultJSON",
+                    ));
+                }
+                Ok(raw)
+            },
+        );
+
+        match commit_res {
+            Ok((completed_st, completed_raw)) => {
+                finish_flight(Ok((completed_raw.into_bytes(), completed_st)))
+            }
+            Err(e) => finish_flight(Err(WorkspaceError::Store(e))),
+        }
+    }
+
     pub fn verify_operation_result_for_read(
         self: &Arc<Self>,
         ctx: &CallContext,
@@ -1260,6 +1604,9 @@ impl Server {
                 &json!({"code": "invalid_operation", "error": "opId is required"}),
             );
         }
+        if self.users.try_acquire_ready_owner(admin, &owner).is_some() {
+            return self.lookup_and_write_operation(admin, owner, &op_id, parsed.include_result);
+        }
         let me = Arc::clone(&self);
         tokio::task::spawn_blocking(move || {
             me.lookup_and_write_operation(admin, owner, &op_id, parsed.include_result)
@@ -1297,6 +1644,9 @@ impl Server {
         let include_result = query_map
             .get("includeResult")
             .is_some_and(|v| v == "true");
+        if self.users.try_acquire_ready_owner(admin, &owner).is_some() {
+            return self.lookup_and_write_operation(admin, owner, &op_id, include_result);
+        }
         let me = Arc::clone(&self);
         tokio::task::spawn_blocking(move || {
             me.lookup_and_write_operation(admin, owner, &op_id, include_result)

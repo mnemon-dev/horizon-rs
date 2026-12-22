@@ -1039,6 +1039,34 @@ pub struct SyncDocumentDelete {
     pub if_version: String,
 }
 
+pub type SyncSourceResponseFn =
+    Arc<dyn Fn(&SyncSourceResult, &str, &str) -> String + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct ExtraSyncReceipt {
+    pub receipt: WriteReceiptSpec,
+    pub build_response: Option<SyncSourceResponseFn>,
+}
+
+impl std::fmt::Debug for ExtraSyncReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtraSyncReceipt")
+            .field("receipt", &self.receipt)
+            .finish()
+    }
+}
+
+pub type InstantOpResultBuilder =
+    Box<dyn FnOnce(&OperationStatus) -> crate::StoreResult<String> + Send>;
+
+pub struct InstantOperationRequest {
+    pub op: OperationStatus,
+    pub enforce_target_lock: bool,
+    pub result_version: String,
+    pub settled_watermarks: Option<BTreeMap<String, String>>,
+    pub build_result: InstantOpResultBuilder,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SyncSourceRequest {
     #[serde(rename = "sourceId", default)]

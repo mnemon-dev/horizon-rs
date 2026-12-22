@@ -1229,7 +1229,7 @@ impl ViewStore {
             return Err(ViewError::Invalid);
         }
 
-        let (s, token) = self.load(&req.id, &req.scope)?;
+        let (s, token, cached_ver) = self.load_arc(&req.id, &req.scope)?;
         let sk = scope_key(s.spec.scope.clone());
 
         let decode_version_record = |vv: ViewVersionRecord| -> ViewResult<ViewState> {
@@ -1249,61 +1249,81 @@ impl ViewStore {
 
         let consumer_has_id = !req.consumer_id.trim().is_empty();
         if req.generation > 0 {
-            let target_state = if s.serial == req.generation && s.search.is_some() {
-                if !req.version.is_empty()
-                    && view_handle("search", &s.search.as_ref().unwrap().items) != req.version
-                {
+            if s.serial == req.generation && s.search.is_some() {
+                if !req.version.is_empty() && cached_ver != req.version {
                     return Err(ViewError::stale(
                         "source_replaced",
                         "Requested View snapshot version does not match generation",
                     ));
                 }
-                s
-            } else {
-                let vv = match self
-                    .raw
-                    .get_view_version_by_generation(&req.id, &sk, req.generation)
-                {
-                    Ok(rec) => rec,
-                    Err(StoreError::ViewVersionNotFound) => self
-                        .query_view_version_by_generation_local(&req.id, &sk, req.generation)?,
-                    Err(e) => return Err(e.into()),
-                };
-                if !req.version.is_empty() && vv.result_version != req.version {
-                    return Err(ViewError::stale(
-                        "source_replaced",
-                        "Requested View snapshot version does not match generation",
-                    ));
-                }
-                decode_version_record(vv)?
+                return self.read_search_with_mode(
+                    &s,
+                    &token,
+                    &req,
+                    consumer_has_id,
+                    false,
+                    Some(&cached_ver),
+                );
+            }
+            let vv = match self
+                .raw
+                .get_view_version_by_generation(&req.id, &sk, req.generation)
+            {
+                Ok(rec) => rec,
+                Err(StoreError::ViewVersionNotFound) => self
+                    .query_view_version_by_generation_local(&req.id, &sk, req.generation)?,
+                Err(e) => return Err(e.into()),
             };
-            return self.read_search_with_mode(&target_state, &token, &req, consumer_has_id, false);
+            if !req.version.is_empty() && vv.result_version != req.version {
+                return Err(ViewError::stale(
+                    "source_replaced",
+                    "Requested View snapshot version does not match generation",
+                ));
+            }
+            let target_state = decode_version_record(vv)?;
+            return self.read_search_with_mode(
+                &target_state,
+                &token,
+                &req,
+                consumer_has_id,
+                false,
+                None,
+            );
         }
 
         if !req.version.is_empty() {
-            let target_state = if s
-                .search
-                .as_ref()
-                .is_some_and(|sr| view_handle("search", &sr.items) == req.version)
-            {
-                s
-            } else {
-                let vv = match self.raw.get_view_version(&req.id, &sk, &req.version) {
-                    Ok(rec) => rec,
-                    Err(StoreError::ViewVersionNotFound) => {
-                        self.query_view_version_local(&req.id, &sk, &req.version)?
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                decode_version_record(vv)?
+            if s.search.is_some() && cached_ver == req.version {
+                return self.read_search_with_mode(
+                    &s,
+                    &token,
+                    &req,
+                    consumer_has_id,
+                    false,
+                    Some(&cached_ver),
+                );
+            }
+            let vv = match self.raw.get_view_version(&req.id, &sk, &req.version) {
+                Ok(rec) => rec,
+                Err(StoreError::ViewVersionNotFound) => {
+                    self.query_view_version_local(&req.id, &sk, &req.version)?
+                }
+                Err(e) => return Err(e.into()),
             };
-            return self.read_search_with_mode(&target_state, &token, &req, consumer_has_id, false);
+            let target_state = decode_version_record(vv)?;
+            return self.read_search_with_mode(
+                &target_state,
+                &token,
+                &req,
+                consumer_has_id,
+                false,
+                None,
+            );
         }
 
         if s.search.is_none() {
             return Err(ViewError::Unbuilt);
         }
-        self.read_search_with_mode(&s, &token, &req, true, false)
+        self.read_search_with_mode(&s, &token, &req, true, false, Some(&cached_ver))
     }
 
     fn mandatory_deltas_context(
@@ -1349,6 +1369,7 @@ impl ViewStore {
         req: &ReadViewRequest,
         apply_deltas: bool,
         version_gap: bool,
+        precomputed_version: Option<&str>,
     ) -> ViewResult<ViewPage> {
         let Some(ref search) = s.search else {
             return Err(ViewError::Unbuilt);
@@ -1363,7 +1384,10 @@ impl ViewStore {
             req.current_mask,
             req.current_build_signature.as_ref(),
         )?;
-        let version = view_handle("search", &search.items);
+        let version = match precomputed_version {
+            Some(v) if !v.is_empty() => v.to_string(),
+            _ => view_handle("search", &search.items),
+        };
         if !req.version.is_empty() && req.version != version {
             return Err(ViewError::stale(
                 "source_replaced",

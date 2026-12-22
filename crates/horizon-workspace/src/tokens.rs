@@ -117,15 +117,111 @@ pub fn base64_raw_url_encode(input: &[u8]) -> String {
     out
 }
 
+#[cfg(target_os = "macos")]
+fn try_fill_kernel_random(mut dst: &mut [u8]) -> bool {
+    while !dst.is_empty() {
+        let chunk_len = dst.len().min(256);
+        let rc = unsafe { libc::getentropy(dst.as_mut_ptr() as *mut libc::c_void, chunk_len) };
+        if rc != 0 {
+            return false;
+        }
+        dst = &mut dst[chunk_len..];
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn try_fill_kernel_random(mut dst: &mut [u8]) -> bool {
+    while !dst.is_empty() {
+        let n = unsafe { libc::getrandom(dst.as_mut_ptr() as *mut libc::c_void, dst.len(), 0) };
+        if n > 0 {
+            let n = (n as usize).min(dst.len());
+            dst = &mut dst[n..];
+            continue;
+        }
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn try_fill_kernel_random(_dst: &mut [u8]) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn fill_os_random(dst: &mut [u8]) -> bool {
+    use std::os::unix::fs::FileExt;
+    use std::sync::OnceLock;
+
+    if try_fill_kernel_random(dst) {
+        return true;
+    }
+
+    // Fallback to persistent /dev/urandom fd via lock-free pread (`read_at`).
+    static URANDOM: OnceLock<Option<std::fs::File>> = OnceLock::new();
+    let Some(file) = URANDOM
+        .get_or_init(|| std::fs::File::open("/dev/urandom").ok())
+        .as_ref()
+    else {
+        return false;
+    };
+    let mut off = 0;
+    while off < dst.len() {
+        match file.read_at(&mut dst[off..], 0) {
+            Ok(0) => return false,
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
+    if N == 0 {
+        return out;
+    }
     #[cfg(unix)]
     {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut out).is_ok() {
+        use std::cell::RefCell;
+
+        struct TlsCsprng {
+            buf: [u8; 256],
+            pos: usize,
+        }
+
+        thread_local! {
+            static TLS_RNG: RefCell<TlsCsprng> = const {
+                RefCell::new(TlsCsprng {
+                    buf: [0u8; 256],
+                    pos: 256,
+                })
+            };
+        }
+
+        if N <= 128 {
+            let filled = TLS_RNG.with(|cell| {
+                let mut rng = cell.borrow_mut();
+                if rng.pos + N > rng.buf.len() {
+                    if !fill_os_random(&mut rng.buf) {
+                        return false;
+                    }
+                    rng.pos = 0;
+                }
+                out.copy_from_slice(&rng.buf[rng.pos..rng.pos + N]);
+                rng.pos += N;
+                true
+            });
+            if filled {
                 return out;
             }
+        } else if fill_os_random(&mut out) {
+            return out;
         }
     }
     // Cross-platform OS CSPRNG fallback: each Uuid::new_v4() draws 122 bits from OS CSPRNG
@@ -188,28 +284,40 @@ pub fn normalize_token_scopes(input: Option<&[String]>) -> Result<Vec<String>, S
     Ok(out)
 }
 
-pub fn extract_presented_tokens(headers: &HeaderMap) -> Vec<String> {
-    let mut out = Vec::new();
+#[inline]
+pub fn presented_token_slices(headers: &HeaderMap) -> [Option<&str>; 2] {
+    let mut out = [None, None];
+    let mut len = 0;
     if let Some(auth_val) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
         let trimmed = auth_val.trim();
         if let Some((scheme, key)) = trimmed.split_once(' ') {
             if scheme.eq_ignore_ascii_case("Bearer") || scheme.eq_ignore_ascii_case("Token") {
-                out.push(key.trim().to_string());
+                out[len] = Some(key.trim());
+                len += 1;
             }
         }
     }
     if let Some(api_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         let trimmed = api_key.trim();
         if !trimmed.is_empty() {
-            out.push(trimmed.to_string());
+            out[len] = Some(trimmed);
         }
     }
     out
 }
 
+pub fn extract_presented_tokens(headers: &HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in presented_token_slices(headers).into_iter().flatten() {
+        out.push(tok.to_string());
+    }
+    out
+}
+
 pub fn has_restricted_user_token(headers: &HeaderMap) -> bool {
-    extract_presented_tokens(headers)
-        .iter()
+    presented_token_slices(headers)
+        .into_iter()
+        .flatten()
         .any(|tok| tok.starts_with(USER_TOKEN_PREFIX))
 }
 

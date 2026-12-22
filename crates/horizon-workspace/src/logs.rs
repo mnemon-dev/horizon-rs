@@ -347,15 +347,23 @@ impl ServerLogger {
         };
         self.memory.add(level, ev);
 
-        let json_line = build_json_log_line(now, level, &msg, &attrs);
-        if let Some(files) = &self.log_files {
-            files.write_line(json_line.as_bytes());
+        let needs_json =
+            self.log_files.is_some() || matches!((&self.sink, self.format), (Some(_), LogFormat::Json));
+        let json_line = if needs_json {
+            Some(build_json_log_line(now, level, &msg, &attrs))
+        } else {
+            None
+        };
+        if let (Some(files), Some(ref jl)) = (&self.log_files, &json_line) {
+            files.write_line(jl.as_bytes());
         }
         if let Some(sink) = &self.sink {
             let mut w = sink.lock();
             match self.format {
                 LogFormat::Json => {
-                    let _ = w.write_all(json_line.as_bytes());
+                    if let Some(ref jl) = json_line {
+                        let _ = w.write_all(jl.as_bytes());
+                    }
                 }
                 LogFormat::Text => {
                     let text_line = build_text_log_line(now, level, &msg, &attrs);

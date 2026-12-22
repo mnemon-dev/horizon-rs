@@ -237,6 +237,7 @@ pub async fn execute_in_process_horizon(
         silent_logs: true,
         runtime_mode: "full".to_string(),
         disable_recovery,
+        disable_store_runtime: true,
         ..ServerConfig::default()
     })?;
 

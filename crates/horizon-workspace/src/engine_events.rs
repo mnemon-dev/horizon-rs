@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use axum::response::sse::{Event as SseEvent, Sse};
@@ -82,11 +83,17 @@ struct EngineEventSub {
 pub struct EngineEventHub {
     next_id: Mutex<u64>,
     subs: Mutex<HashMap<u64, EngineEventSub>>,
+    sub_count: AtomicUsize,
 }
 
 impl EngineEventHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    #[inline]
+    pub fn has_subscribers(&self) -> bool {
+        self.sub_count.load(Ordering::Relaxed) > 0
     }
 
     pub fn subscribe(
@@ -107,18 +114,22 @@ impl EngineEventHub {
             *g += 1;
             *g
         };
-        self.subs.lock().insert(
-            id,
-            EngineEventSub {
-                user_key,
-                token_id,
-                source_ids,
-                view_ids,
-                allow_sources,
-                allow_views,
-                tx,
-            },
-        );
+        {
+            let mut g = self.subs.lock();
+            g.insert(
+                id,
+                EngineEventSub {
+                    user_key,
+                    token_id,
+                    source_ids,
+                    view_ids,
+                    allow_sources,
+                    allow_views,
+                    tx,
+                },
+            );
+            self.sub_count.store(g.len(), Ordering::Relaxed);
+        }
 
         struct CleanupStream {
             id: u64,
@@ -128,7 +139,9 @@ impl EngineEventHub {
 
         impl Drop for CleanupStream {
             fn drop(&mut self) {
-                self.hub.subs.lock().remove(&self.id);
+                let mut g = self.hub.subs.lock();
+                g.remove(&self.id);
+                self.hub.sub_count.store(g.len(), Ordering::Relaxed);
             }
         }
 
@@ -154,11 +167,13 @@ impl EngineEventHub {
         if tid.is_empty() {
             return;
         }
-        self.subs.lock().retain(|_, sub| sub.token_id != tid);
+        let mut g = self.subs.lock();
+        g.retain(|_, sub| sub.token_id != tid);
+        self.sub_count.store(g.len(), Ordering::Relaxed);
     }
 
     pub fn publish(&self, user_key: &str, mut ev: EngineEvent) {
-        if user_key.is_empty() {
+        if user_key.is_empty() || !self.has_subscribers() {
             return;
         }
         if ev.at.is_empty() {
@@ -210,8 +225,11 @@ impl EngineEventHub {
                 }
             }
         }
-        for id in to_remove {
-            subs.remove(&id);
+        if !to_remove.is_empty() {
+            for id in to_remove {
+                subs.remove(&id);
+            }
+            self.sub_count.store(subs.len(), Ordering::Relaxed);
         }
     }
 }

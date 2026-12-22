@@ -394,7 +394,8 @@ impl Store {
         let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let mut stmt = tx.prepare("INSERT OR IGNORE INTO embeddings VALUES(?1,?2,?3,?4)")?;
+            let mut stmt =
+                tx.prepare_cached("INSERT OR IGNORE INTO embeddings VALUES(?1,?2,?3,?4)")?;
             for (i, text) in texts.iter().enumerate() {
                 stmt.execute(params![
                     text_hash(text),
@@ -430,7 +431,7 @@ impl Store {
             for k in part {
                 bind.push(rusqlite::types::Value::Text(k.clone()));
             }
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let mut rows = stmt.query(params_from_iter(bind))?;
             while let Some(row) = rows.next()? {
                 let key: String = row.get(0)?;
@@ -672,30 +673,21 @@ mod tests {
 
         // Verify selection_vector_rank ordering (closest to [1, 0] first, duplicates preserved).
         let sel = QuerySelection::new(vec![
-            QueryDoc {
-                rec: crate::schema::InternalRecord {
-                    id: "doc-a".into(),
-                    vector_text: "0".into(),
-                    ..Default::default()
-                },
-                search_lower: None,
-            },
-            QueryDoc {
-                rec: crate::schema::InternalRecord {
-                    id: "doc-b".into(),
-                    vector_text: "1".into(),
-                    ..Default::default()
-                },
-                search_lower: None,
-            },
-            QueryDoc {
-                rec: crate::schema::InternalRecord {
-                    id: "doc-c".into(),
-                    vector_text: "0".into(),
-                    ..Default::default()
-                },
-                search_lower: None,
-            },
+            QueryDoc::new(crate::schema::InternalRecord {
+                id: "doc-a".into(),
+                vector_text: "0".into(),
+                ..Default::default()
+            }),
+            QueryDoc::new(crate::schema::InternalRecord {
+                id: "doc-b".into(),
+                vector_text: "1".into(),
+                ..Default::default()
+            }),
+            QueryDoc::new(crate::schema::InternalRecord {
+                id: "doc-c".into(),
+                vector_text: "0".into(),
+                ..Default::default()
+            }),
         ]);
         let ranked = store
             .selection_vector_rank("needle", &sel, &cfg)

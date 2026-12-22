@@ -173,6 +173,7 @@ struct ViewFill {
     max_chars: usize,
     used: usize,
     selected: Vec<String>,
+    selected_set: HashSet<String>,
     texts: HashSet<String>,
     joined: bool,
     rune_units: bool,
@@ -185,6 +186,7 @@ impl ViewFill {
             max_chars,
             used: 0,
             selected: Vec::new(),
+            selected_set: HashSet::new(),
             texts: HashSet::new(),
             joined: false,
             rune_units: false,
@@ -204,14 +206,15 @@ impl ViewFill {
     }
 
     fn fits(&self, item: &SimpleItem) -> bool {
-        !self.texts.contains(&collapse_space(&item.evidence.text))
-            && self.selected.len() < self.max_items
+        self.selected.len() < self.max_items
             && self.used + self.cost(item) <= self.max_chars
+            && !self.texts.contains(&collapse_space(&item.evidence.text))
     }
 
     fn take(&mut self, item: &SimpleItem) {
         self.used += self.cost(item);
         self.selected.push(item.id.clone());
+        self.selected_set.insert(item.id.clone());
         self.texts.insert(collapse_space(&item.evidence.text));
     }
 
@@ -220,7 +223,8 @@ impl ViewFill {
             let Some(item) = run.items.get(id) else {
                 return false;
             };
-            !self.selected.contains(id) && !self.texts.contains(&collapse_space(&item.evidence.text))
+            !self.selected_set.contains(id)
+                && !self.texts.contains(&collapse_space(&item.evidence.text))
         })
     }
 
@@ -314,7 +318,7 @@ fn composed_with_units(
             break;
         }
         if let Some(item) = run.items.get(id) {
-            if current(item) && !v.selected.contains(id) && v.fits(item) {
+            if current(item) && !v.selected_set.contains(id) && v.fits(item) {
                 v.take(item);
             }
         }

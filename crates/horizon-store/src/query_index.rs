@@ -1,4 +1,4 @@
-use crate::bm25::lower_text;
+use crate::bm25::{lower_text, visit_lexical_tokens_unordered};
 use crate::error::{StoreError, StoreResult};
 use crate::lexical::{
     compare_score, fuse, fuse_ranked, rank, scored_ids, top_scores, LexicalIndex, PreparedLexical,
@@ -12,17 +12,17 @@ use crate::schema::{
     resolve_revision, visible_record, ConnPool, InternalRecord, Store,
 };
 use crate::types::{
-    DerivedMetadata, EmbeddingConfig, EntityMode, IndexPolicy, IndexResult, Intent, Link, Nearby,
-    QueryRequest, QueryResult, ResolvedScope, Scope,
+    DerivedMetadata, EmbeddingConfig, EntityMode, Head, IndexPolicy, IndexResult, Intent, Link,
+    Nearby, QueryRequest, QueryResult, RecordValue, ResolvedScope, Scope, Source, SourceProgress,
 };
 use crate::vectors::vector_key;
 use chrono::{DateTime, Days, FixedOffset, NaiveDate, TimeDelta};
 use parking_lot::{Condvar, Mutex};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
@@ -87,37 +87,730 @@ pub(crate) struct ActiveRuntime {
     pub cache: Arc<QueryCache>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CommitDelta {
+    pub from_rev: i64,
+    pub to_rev: i64,
+    pub to_hash: String,
+    pub removed_ids: Vec<String>,
+    pub upserted_docs: Vec<QueryDoc>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StagedCorpusDelta {
+    pub from_rev: i64,
+    pub from_hash: String,
+    pub to_rev: i64,
+    pub to_hash: String,
+    pub to_max_seq: i64,
+    pub removed_ids: Vec<String>,
+    pub upserted_docs: Vec<QueryDoc>,
+}
+
+pub(crate) struct StagedCorpusGuard<'a> {
+    store: &'a Store,
+    committed: bool,
+}
+
+impl<'a> StagedCorpusGuard<'a> {
+    pub fn new(store: &'a Store) -> Self {
+        Self {
+            store,
+            committed: false,
+        }
+    }
+
+    pub fn commit(mut self) {
+        self.store.commit_staged_live_corpus();
+        self.committed = true;
+    }
+}
+
+impl Drop for StagedCorpusGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.store.abort_staged_live_corpus();
+        }
+    }
+}
+
+const MAX_COMMIT_DELTAS: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct LiveCorpusState {
+    pub initialized: bool,
+    pub rev: i64,
+    pub hash: String,
+    pub max_seq: i64,
+    pub last_fts_max_version: i64,
+    pub unindexed_fts_count: usize,
+    pub by_seq: BTreeMap<i64, QueryDoc>,
+    pub id_to_seq: HashMap<String, i64>,
+    pub version_to_seq: HashMap<i64, i64>,
+    pub active_docs_by_source: HashMap<String, usize>,
+    pub source_record_ids: BTreeMap<i64, String>,
+    pub global_heads_by_source: HashMap<String, BTreeMap<i64, Head>>,
+    pub deltas: VecDeque<CommitDelta>,
+    pub staged: Option<StagedCorpusDelta>,
+}
+
+impl LiveCorpusState {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    fn is_global_head_doc(doc: &QueryDoc) -> bool {
+        let r = doc.record();
+        r.state == "active"
+            && r.scope != "project"
+            && r.scope != "session"
+            && !matches!(
+                r.kind.as_str(),
+                "memory-document" | "memory-index" | "memory-source"
+            )
+    }
+
+    fn insert_doc_bookkeeping(&mut self, doc: QueryDoc, track_fts: bool) {
+        let seq = doc.seq;
+        let ver = doc.version_id;
+        let id = doc.id.clone();
+        if track_fts && ver > 0 {
+            if doc.token_count == -1 {
+                self.unindexed_fts_count += 1;
+            } else if ver > self.last_fts_max_version {
+                self.last_fts_max_version = ver;
+            }
+        }
+        if doc.kind == "memory-document" && !doc.is_deleted_doc() {
+            let sid = doc.data_source_id().to_string();
+            *self.active_docs_by_source.entry(sid).or_insert(0) += 1;
+        } else if doc.kind == "memory-source" {
+            self.source_record_ids.insert(seq, id.clone());
+        } else if Self::is_global_head_doc(&doc) {
+            let sid = doc.data_source_id().to_string();
+            self.global_heads_by_source
+                .entry(sid.clone())
+                .or_default()
+                .insert(
+                    seq,
+                    Head {
+                        id: id.clone(),
+                        version: ver,
+                        source_id: sid,
+                        write_revision: doc.write_revision,
+                    },
+                );
+        }
+        if seq > self.max_seq {
+            self.max_seq = seq;
+        }
+        if ver > 0 {
+            self.version_to_seq.insert(ver, seq);
+        }
+        self.id_to_seq.insert(id, seq);
+        self.by_seq.insert(seq, doc);
+    }
+
+    fn remove_doc_by_id_bookkeeping(&mut self, id: &str, track_fts: bool) {
+        let Some(seq) = self.id_to_seq.remove(id) else {
+            return;
+        };
+        let Some(old) = self.by_seq.remove(&seq) else {
+            return;
+        };
+        if old.version_id > 0 {
+            self.version_to_seq.remove(&old.version_id);
+            if track_fts && old.token_count == -1 {
+                self.unindexed_fts_count = self.unindexed_fts_count.saturating_sub(1);
+            }
+        }
+        if old.kind == "memory-document" && !old.is_deleted_doc() {
+            let sid = old.data_source_id();
+            if let Some(cnt) = self.active_docs_by_source.get_mut(sid) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.active_docs_by_source.remove(sid);
+                }
+            }
+        } else if old.kind == "memory-source" {
+            self.source_record_ids.remove(&seq);
+        } else if Self::is_global_head_doc(&old) {
+            let sid = old.data_source_id();
+            if let Some(map) = self.global_heads_by_source.get_mut(sid) {
+                map.remove(&seq);
+                if map.is_empty() {
+                    self.global_heads_by_source.remove(sid);
+                }
+            }
+        }
+    }
+
+    pub fn reset_from_docs(&mut self, rev: i64, hash: String, docs: Vec<QueryDoc>, track_fts: bool) {
+        self.clear();
+        self.initialized = true;
+        self.rev = rev;
+        self.hash = hash;
+        self.id_to_seq.reserve(docs.len());
+        self.version_to_seq.reserve(docs.len());
+        for doc in docs {
+            self.insert_doc_bookkeeping(doc, track_fts);
+        }
+    }
+
+    pub fn apply_delta(&mut self, delta: CommitDelta, track_fts: bool) {
+        for rem_id in &delta.removed_ids {
+            self.remove_doc_by_id_bookkeeping(rem_id, track_fts);
+        }
+        for doc in &delta.upserted_docs {
+            if self.id_to_seq.contains_key(&doc.id) {
+                self.remove_doc_by_id_bookkeeping(&doc.id, track_fts);
+            }
+            self.insert_doc_bookkeeping(doc.clone(), track_fts);
+        }
+        self.rev = delta.to_rev;
+        self.hash = delta.to_hash.clone();
+        if self.deltas.len() >= MAX_COMMIT_DELTAS {
+            self.deltas.pop_front();
+        }
+        self.deltas.push_back(delta);
+    }
+
+    pub fn apply_fts_token_counts(&mut self, indexed: &[(i64, i64)]) -> bool {
+        if indexed.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        let mut min_ver = i64::MAX;
+        for &(ver, tok_cnt) in indexed {
+            if ver < min_ver {
+                min_ver = ver;
+            }
+            if ver > self.last_fts_max_version {
+                self.last_fts_max_version = ver;
+            }
+            if let Some(&seq) = self.version_to_seq.get(&ver) {
+                if let Some(doc) = self.by_seq.get(&seq) {
+                    if doc.token_count != tok_cnt {
+                        if doc.token_count == -1 && tok_cnt != -1 {
+                            self.unindexed_fts_count = self.unindexed_fts_count.saturating_sub(1);
+                        }
+                        let updated = doc.with_token_count(tok_cnt);
+                        self.by_seq.insert(seq, updated);
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !self.deltas.is_empty() {
+            if indexed.len() <= 4 {
+                for d in self.deltas.iter_mut().rev() {
+                    if !d.upserted_docs.is_empty()
+                        && d.upserted_docs
+                            .iter()
+                            .all(|doc| doc.version_id > 0 && doc.version_id < min_ver)
+                    {
+                        break;
+                    }
+                    for doc in &mut d.upserted_docs {
+                        if let Some(&(_, tc)) = indexed.iter().find(|&&(v, _)| v == doc.version_id)
+                        {
+                            if doc.token_count != tc {
+                                *doc = doc.with_token_count(tc);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let ver_map: HashMap<i64, i64> = indexed.iter().copied().collect();
+                for d in self.deltas.iter_mut().rev() {
+                    if !d.upserted_docs.is_empty()
+                        && d.upserted_docs
+                            .iter()
+                            .all(|doc| doc.version_id > 0 && doc.version_id < min_ver)
+                    {
+                        break;
+                    }
+                    for doc in &mut d.upserted_docs {
+                        if let Some(&tc) = ver_map.get(&doc.version_id) {
+                            if doc.token_count != tc {
+                                *doc = doc.with_token_count(tc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        any
+    }
+
+    pub fn collect_docs_vec(&self) -> Vec<QueryDoc> {
+        self.by_seq.values().cloned().collect()
+    }
+
+    pub fn deltas_between(&self, from_rev: i64, to_rev: i64, to_hash: &str) -> Option<Vec<CommitDelta>> {
+        if self.rev != to_rev || self.hash != to_hash || from_rev >= to_rev {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut want_rev = from_rev;
+        for d in &self.deltas {
+            if d.from_rev == want_rev {
+                want_rev = d.to_rev;
+                out.push(d.clone());
+                if want_rev == to_rev {
+                    return if d.to_hash == to_hash { Some(out) } else { None };
+                }
+            } else if !out.is_empty() {
+                return None;
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct StoreIndexState {
     pub(crate) next_runtime_id: AtomicU64,
     pub(crate) runtime: Mutex<Option<ActiveRuntime>>,
     pub(crate) cache: Mutex<Option<Arc<QueryCache>>>,
+    pub(crate) fallback_cache: Arc<QueryCache>,
+    pub(crate) live_corpus: Mutex<LiveCorpusState>,
     pub(crate) session_cache: SessionCache,
     pub(crate) session_builds: AtomicI64,
 }
 
+impl StoreIndexState {
+    pub fn clear_fallback_cache(&self) {
+        let mut st = self.fallback_cache.mu.lock();
+        *st = QueryCacheState::default();
+    }
+
+    pub fn clear_on_close(&self) {
+        self.clear_fallback_cache();
+        self.live_corpus.lock().clear();
+        self.session_cache.clear();
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PretokenizedLexical {
+    pub length: u32,
+    pub terms: Box<[(Box<str>, u32)]>,
+}
+
+fn build_pretokenized_lexical(text: &str) -> PretokenizedLexical {
+    if text.is_empty() {
+        return PretokenizedLexical {
+            length: 0,
+            terms: Box::new([]),
+        };
+    }
+    let mut index_by_tok: HashMap<String, usize> = HashMap::with_capacity((text.len() / 8 + 4).min(256));
+    let mut ordered: Vec<(Box<str>, u32)> = Vec::with_capacity((text.len() / 8 + 4).min(256));
+    let total = visit_lexical_tokens_unordered(text, false, |tok| {
+        if let Some(&pos) = index_by_tok.get(tok) {
+            ordered[pos].1 = ordered[pos].1.saturating_add(1);
+        } else {
+            let pos = ordered.len();
+            let owned = tok.to_string();
+            index_by_tok.insert(owned.clone(), pos);
+            ordered.push((owned.into_boxed_str(), 1));
+        }
+    });
+    PretokenizedLexical {
+        length: total.min(u32::MAX as usize) as u32,
+        terms: ordered.into_boxed_slice(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreextractedRecordMeta {
+    base_index_meta: Option<IndexMetadata>,
+    is_deleted_doc: bool,
+    session_key: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct QueryDocInner {
+    pub rec: InternalRecord,
+    pub search_lower: OnceLock<String>,
+    pub lexical: OnceLock<PretokenizedLexical>,
+    pub nlp_words: OnceLock<Box<[String]>>,
+    pub plain_entities: OnceLock<Box<[String]>>,
+    record_meta: Option<PreextractedRecordMeta>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct QueryDoc {
-    pub rec: InternalRecord,
-    pub search_lower: Option<String>,
+    inner: Arc<QueryDocInner>,
 }
 
 impl Deref for QueryDoc {
     type Target = InternalRecord;
     fn deref(&self) -> &Self::Target {
-        &self.rec
+        &self.inner.rec
     }
 }
 
-impl QueryDoc {
-    pub fn search_lower_cow(&self) -> std::borrow::Cow<'_, str> {
-        if let Some(ref sl) = self.search_lower {
-            std::borrow::Cow::Borrowed(sl.as_str())
-        } else if self.rec.search_text.is_empty() {
-            std::borrow::Cow::Borrowed("")
-        } else {
-            std::borrow::Cow::Owned(lower_text(&self.rec.search_text))
+fn slim_record_for_query_doc(mut rec: InternalRecord, source_id_opt: Option<&str>) -> InternalRecord {
+    let status_val = rec.data.remove("status");
+    let existing_sid = rec
+        .data
+        .get("sourceId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    rec.data.clear();
+    if let Some(st) = status_val {
+        rec.data.insert("status".to_string(), st);
+    }
+    if let Some(sid) = source_id_opt {
+        rec.data
+            .insert("sourceId".to_string(), JsonValue::String(sid.to_string()));
+    } else if let Some(sid) = existing_sid {
+        rec.data
+            .insert("sourceId".to_string(), JsonValue::String(sid));
+    }
+    rec.content = String::new();
+    rec.raw = String::new();
+    rec.has_content = false;
+    rec
+}
+
+fn extract_preextracted_meta_and_source(
+    rec: &InternalRecord,
+    top_val: &JsonValue,
+) -> (PreextractedRecordMeta, Option<String>) {
+    let base_index_meta = decode_index_metadata_from_value(top_val);
+    let mut is_deleted_doc = false;
+    let mut source_id_opt: Option<String> = None;
+    let mut sess_str = "";
+    let mut doc_str = "";
+    let mut ev_str = "";
+
+    if let Some(df) = top_val
+        .as_object()
+        .and_then(|o| o.get("data"))
+        .and_then(|d| d.as_object())
+    {
+        if let Some(sid) = df.get("sourceId").and_then(|v| v.as_str()) {
+            source_id_opt = Some(sid.to_string());
         }
+        if rec.kind == "memory-document" {
+            if let Some(del_v) = df.get("deleted") {
+                is_deleted_doc = match del_v {
+                    JsonValue::Bool(true) => true,
+                    JsonValue::Number(n) => n.as_f64() == Some(1.0),
+                    _ => false,
+                };
+            }
+        }
+        if let Some(s) = df.get("session").and_then(|v| v.as_str()) {
+            sess_str = s;
+        }
+        if let Some(d) = df.get("documentID").and_then(|v| v.as_str()) {
+            doc_str = d;
+        }
+        if let Some(e) = df.get("eventAt").and_then(|v| v.as_str()) {
+            ev_str = e;
+        }
+    }
+
+    let session_key = if rec.state == "active"
+        && !matches!(
+            rec.kind.as_str(),
+            "memory-document" | "memory-index" | "memory-source"
+        ) {
+        session_of(rec, sess_str, doc_str, ev_str)
+    } else {
+        None
+    };
+
+    (
+        PreextractedRecordMeta {
+            base_index_meta,
+            is_deleted_doc,
+            session_key,
+        },
+        source_id_opt,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FastDeletedValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl FastDeletedValue {
+    #[inline]
+    fn is_true(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Int(n) => *n == 1,
+            Self::Float(f) => *f == 1.0,
+            Self::Other(_) => false,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct FastRawData {
+    #[serde(rename = "sourceId", default)]
+    source_id: Option<String>,
+    #[serde(rename = "sourceDocumentId", default)]
+    source_document_id: Option<String>,
+    #[serde(rename = "deleted", default)]
+    deleted: Option<FastDeletedValue>,
+    #[serde(rename = "session", default)]
+    session: Option<String>,
+    #[serde(rename = "documentID", default)]
+    document_id: Option<String>,
+    #[serde(rename = "eventAt", default)]
+    event_at: Option<String>,
+    #[serde(rename = "entities", default)]
+    entities: Option<Vec<String>>,
+    #[serde(rename = "aliases", default)]
+    aliases: Option<Vec<String>>,
+    #[serde(rename = "links", default)]
+    links: Option<Vec<Link>>,
+    #[serde(rename = "supersedesDocs", default)]
+    supersedes_docs: Option<Vec<String>>,
+    #[serde(rename = "wikiRefs", default)]
+    wiki_refs: Option<Vec<String>>,
+    #[serde(rename = "mnemonSupersedes", default)]
+    supersedes: Option<SupersedesClaim>,
+}
+
+#[derive(Deserialize)]
+struct FastRawRecordJson {
+    #[serde(rename = "version", default)]
+    version: Option<i64>,
+    #[serde(rename = "title", default)]
+    title: Option<String>,
+    #[serde(rename = "data", default)]
+    data: Option<FastRawData>,
+}
+
+fn extract_preextracted_from_fast_raw(
+    rec: &InternalRecord,
+    fast: FastRawRecordJson,
+) -> (PreextractedRecordMeta, Option<String>) {
+    let mut meta = IndexMetadata {
+        version: fast.version.unwrap_or(0),
+        title: fast.title.unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut is_deleted_doc = false;
+    let mut source_id_opt: Option<String> = None;
+    let mut sess_owned = String::new();
+    let mut doc_owned = String::new();
+
+    if let Some(df) = fast.data {
+        if let Some(sid) = df.source_id {
+            meta.source_id = sid.clone();
+            source_id_opt = Some(sid);
+        }
+        meta.source_document_id = df.source_document_id.unwrap_or_default();
+        if rec.kind == "memory-document" {
+            if let Some(del_v) = df.deleted {
+                is_deleted_doc = del_v.is_true();
+            }
+        }
+        if let Some(s) = df.session {
+            sess_owned = s;
+        }
+        if let Some(d) = df.document_id {
+            doc_owned = d;
+        }
+        meta.event_at = df.event_at.unwrap_or_default();
+        meta.entities = df.entities.unwrap_or_default();
+        meta.aliases = df.aliases.unwrap_or_default();
+        meta.links = df.links.unwrap_or_default();
+        meta.supersedes_docs = df.supersedes_docs.unwrap_or_default();
+        meta.wiki_refs = df.wiki_refs.unwrap_or_default();
+        meta.supersedes = df.supersedes;
+    }
+
+    let session_key = if rec.state == "active"
+        && !matches!(
+            rec.kind.as_str(),
+            "memory-document" | "memory-index" | "memory-source"
+        )
+    {
+        session_of(rec, &sess_owned, &doc_owned, &meta.event_at)
+    } else {
+        None
+    };
+
+    (
+        PreextractedRecordMeta {
+            base_index_meta: Some(meta),
+            is_deleted_doc,
+            session_key,
+        },
+        source_id_opt,
+    )
+}
+
+impl QueryDoc {
+    pub fn new(rec: InternalRecord) -> Self {
+        Self {
+            inner: Arc::new(QueryDocInner {
+                rec,
+                search_lower: OnceLock::new(),
+                lexical: OnceLock::new(),
+                nlp_words: OnceLock::new(),
+                plain_entities: OnceLock::new(),
+                record_meta: None,
+            }),
+        }
+    }
+
+    pub fn from_record_and_value(rec: InternalRecord, top_val: &JsonValue) -> Self {
+        let (meta, source_id_opt) = extract_preextracted_meta_and_source(&rec, top_val);
+        let slim = slim_record_for_query_doc(rec, source_id_opt.as_deref());
+        Self {
+            inner: Arc::new(QueryDocInner {
+                rec: slim,
+                search_lower: OnceLock::new(),
+                lexical: OnceLock::new(),
+                nlp_words: OnceLock::new(),
+                plain_entities: OnceLock::new(),
+                record_meta: Some(meta),
+            }),
+        }
+    }
+
+    pub fn from_record_and_raw(rec: InternalRecord, raw_json: &str) -> Self {
+        if let Ok(fast) = serde_json::from_str::<FastRawRecordJson>(raw_json) {
+            let (meta, source_id_opt) = extract_preextracted_from_fast_raw(&rec, fast);
+            let slim = slim_record_for_query_doc(rec, source_id_opt.as_deref());
+            return Self {
+                inner: Arc::new(QueryDocInner {
+                    rec: slim,
+                    search_lower: OnceLock::new(),
+                    lexical: OnceLock::new(),
+                    nlp_words: OnceLock::new(),
+                    plain_entities: OnceLock::new(),
+                    record_meta: Some(meta),
+                }),
+            };
+        }
+        if let Ok(top_val) = serde_json::from_str::<JsonValue>(raw_json) {
+            Self::from_record_and_value(rec, &top_val)
+        } else if let Ok(top_val) = crate::types::decode_json_lenient::<JsonValue>(raw_json) {
+            Self::from_record_and_value(rec, &top_val)
+        } else {
+            Self::new(slim_record_for_query_doc(rec, None))
+        }
+    }
+
+    pub fn with_token_count(&self, token_count: i64) -> Self {
+        let mut rec = self.inner.rec.clone();
+        rec.token_count = token_count;
+        let search_lower = OnceLock::new();
+        if let Some(sl) = self.inner.search_lower.get() {
+            let _ = search_lower.set(sl.clone());
+        }
+        let lexical = OnceLock::new();
+        if let Some(pre) = self.inner.lexical.get() {
+            let _ = lexical.set(PretokenizedLexical {
+                length: pre.length,
+                terms: pre.terms.clone(),
+            });
+        }
+        let nlp_words = OnceLock::new();
+        if let Some(w) = self.inner.nlp_words.get() {
+            let _ = nlp_words.set(w.clone());
+        }
+        let plain_entities = OnceLock::new();
+        if let Some(e) = self.inner.plain_entities.get() {
+            let _ = plain_entities.set(e.clone());
+        }
+        Self {
+            inner: Arc::new(QueryDocInner {
+                rec,
+                search_lower,
+                lexical,
+                nlp_words,
+                plain_entities,
+                record_meta: self.inner.record_meta.clone(),
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn record(&self) -> &InternalRecord {
+        &self.inner.rec
+    }
+
+    pub fn search_lower_str(&self) -> &str {
+        if self.inner.rec.search_text.is_empty() {
+            return "";
+        }
+        self.inner
+            .search_lower
+            .get_or_init(|| lower_text(&self.inner.rec.search_text))
+            .as_str()
+    }
+
+    pub fn search_lower_cow(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(self.search_lower_str())
+    }
+
+    pub fn lexical_terms(&self) -> &PretokenizedLexical {
+        self.inner
+            .lexical
+            .get_or_init(|| build_pretokenized_lexical(&self.inner.rec.search_text))
+    }
+
+    pub fn nlp_words(&self) -> &[String] {
+        self.inner.nlp_words.get_or_init(|| {
+            let mut set = HashSet::new();
+            add_tokens(&mut set, &self.inner.rec.search_text);
+            let mut list: Vec<String> = set.into_iter().collect();
+            list.sort();
+            list.into_boxed_slice()
+        })
+    }
+
+    pub fn plain_entities(&self) -> &[String] {
+        self.inner
+            .plain_entities
+            .get_or_init(|| extract_entities(&self.inner.rec.search_text).into_boxed_slice())
+    }
+
+    #[inline]
+    pub fn is_deleted_doc(&self) -> bool {
+        self.inner
+            .record_meta
+            .as_ref()
+            .is_some_and(|m| m.is_deleted_doc)
+    }
+
+    #[inline]
+    pub fn has_preextracted_meta(&self) -> bool {
+        self.inner.record_meta.is_some()
+    }
+
+    #[inline]
+    fn base_index_meta(&self) -> Option<&IndexMetadata> {
+        self.inner
+            .record_meta
+            .as_ref()
+            .and_then(|m| m.base_index_meta.as_ref())
+    }
+
+    #[inline]
+    pub fn session_key(&self) -> Option<&str> {
+        self.inner
+            .record_meta
+            .as_ref()
+            .and_then(|m| m.session_key.as_deref())
     }
 }
 
@@ -130,6 +823,11 @@ pub(crate) struct SelectionInner {
     pub(crate) vector_loading: HashSet<String>,
 }
 
+#[inline]
+fn doc_is_fts_ready(r: &InternalRecord) -> bool {
+    r.version_id != 0 && r.token_count >= 0 && (r.token_count as u64) <= (u32::MAX as u64)
+}
+
 #[derive(Debug)]
 pub(crate) struct QuerySelection {
     pub docs: Vec<QueryDoc>,
@@ -137,12 +835,32 @@ pub(crate) struct QuerySelection {
     pub by_id: HashMap<String, usize>,
     pub total: usize,
     pub ready: bool,
+    pub unready_count: usize,
     pub prefix_limit: std::sync::atomic::AtomicUsize,
     pub first: i64,
     pub last: i64,
     pub(crate) inner: Mutex<SelectionInner>,
     pub(crate) cv: Condvar,
     recent: OnceLock<Vec<usize>>,
+}
+
+impl Clone for QuerySelection {
+    fn clone(&self) -> Self {
+        Self {
+            docs: self.docs.clone(),
+            wanted: self.wanted.clone(),
+            by_id: self.by_id.clone(),
+            total: self.total,
+            ready: self.ready,
+            unready_count: self.unready_count,
+            prefix_limit: std::sync::atomic::AtomicUsize::new(self.prefix_limit()),
+            first: self.first,
+            last: self.last,
+            inner: Mutex::new(SelectionInner::default()),
+            cv: Condvar::new(),
+            recent: OnceLock::new(),
+        }
+    }
 }
 
 impl std::fmt::Debug for SelectionInner {
@@ -160,7 +878,7 @@ impl QuerySelection {
         let mut wanted = HashMap::with_capacity(docs.len());
         let mut by_id = HashMap::with_capacity(docs.len());
         let mut total = 0usize;
-        let mut ready = (docs.len() as u64) <= (u32::MAX as u64);
+        let mut unready_count = 0usize;
         let mut first = 0i64;
         let mut last = 0i64;
 
@@ -170,10 +888,9 @@ impl QuerySelection {
             if r.token_count > 0 {
                 total = total.saturating_add(r.token_count as usize);
             }
-            ready = ready
-                && r.version_id != 0
-                && r.token_count >= 0
-                && (r.token_count as u64) <= (u32::MAX as u64);
+            if !doc_is_fts_ready(r) {
+                unready_count += 1;
+            }
             if i == 0 || r.version_id < first {
                 first = r.version_id;
             }
@@ -181,6 +898,7 @@ impl QuerySelection {
                 last = r.version_id;
             }
         }
+        let ready = (docs.len() as u64) <= (u32::MAX as u64) && unready_count == 0;
 
         Self {
             docs,
@@ -188,6 +906,7 @@ impl QuerySelection {
             by_id,
             total,
             ready,
+            unready_count,
             prefix_limit: std::sync::atomic::AtomicUsize::new(prefix_limit),
             first,
             last,
@@ -195,6 +914,78 @@ impl QuerySelection {
             cv: Condvar::new(),
             recent: OnceLock::new(),
         }
+    }
+
+    pub fn append_docs(&mut self, added: &[QueryDoc], bump_prefix_to_300k: bool) {
+        if added.is_empty() {
+            return;
+        }
+        let was_empty = self.docs.is_empty();
+        for (k, r) in added.iter().enumerate() {
+            let idx = self.docs.len();
+            self.wanted.insert(r.version_id, idx);
+            self.by_id.insert(r.id.clone(), idx);
+            if r.token_count > 0 {
+                self.total = self.total.saturating_add(r.token_count as usize);
+            }
+            if !doc_is_fts_ready(r) {
+                self.unready_count += 1;
+            }
+            if (was_empty && k == 0) || r.version_id < self.first {
+                self.first = r.version_id;
+            }
+            if r.version_id > self.last {
+                self.last = r.version_id;
+            }
+            self.docs.push(r.clone());
+        }
+        self.ready = (self.docs.len() as u64) <= (u32::MAX as u64) && self.unready_count == 0;
+        if bump_prefix_to_300k {
+            self.prefix_limit.store(
+                self.docs.len().min(300_000),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        self.recent = OnceLock::new();
+        let mut inner = self.inner.lock();
+        inner.df = None;
+        inner.vectors.clear();
+        inner.vector_order.clear();
+    }
+
+    pub fn apply_fts_token_counts(&mut self, indexed: &[(i64, i64)]) -> bool {
+        let mut changed = false;
+        for &(ver, tok_cnt) in indexed {
+            let Some(&idx) = self.wanted.get(&ver) else {
+                continue;
+            };
+            let old_doc = &self.docs[idx];
+            if old_doc.token_count == tok_cnt {
+                continue;
+            }
+            let was_ready = doc_is_fts_ready(old_doc);
+            if old_doc.token_count > 0 {
+                self.total = self.total.saturating_sub(old_doc.token_count as usize);
+            }
+            let updated = old_doc.with_token_count(tok_cnt);
+            if updated.token_count > 0 {
+                self.total = self.total.saturating_add(updated.token_count as usize);
+            }
+            let now_ready = doc_is_fts_ready(&updated);
+            if !was_ready && now_ready {
+                self.unready_count = self.unready_count.saturating_sub(1);
+            } else if was_ready && !now_ready {
+                self.unready_count += 1;
+            }
+            self.docs[idx] = updated;
+            changed = true;
+        }
+        if changed {
+            self.ready = (self.docs.len() as u64) <= (u32::MAX as u64) && self.unready_count == 0;
+            let mut inner = self.inner.lock();
+            inner.df = None;
+        }
+        changed
     }
 
     pub fn prefix_limit(&self) -> usize {
@@ -312,13 +1103,16 @@ pub(crate) struct QueryCacheState {
     pub derived_order: Vec<String>,
     pub derived_docs: usize,
     pub derived_loading: bool,
+    pub latest_derived_by_scope: HashMap<String, (i64, String)>,
     pub current: String,
     pub indexes: HashMap<String, Arc<LexicalIndex>>,
     pub order: Vec<String>,
     pub documents: usize,
+    pub latest_lexical_by_scope: HashMap<String, (i64, String)>,
     pub vectors: HashMap<String, Vec<f32>>,
     pub queries: HashMap<String, Vec<f32>>,
     pub query_order: Vec<String>,
+    pub snapshot_rev: i64,
     pub snapshot_hash: String,
     pub snapshot: Option<Arc<Vec<QueryDoc>>>,
     pub snapshot_loading: bool,
@@ -326,6 +1120,7 @@ pub(crate) struct QueryCacheState {
     pub selections: HashMap<String, Arc<QuerySelection>>,
     pub selection_order: Vec<String>,
     pub selection_docs: usize,
+    pub latest_selection_by_scope: HashMap<String, (i64, String)>,
     pub all_selection: Option<Arc<QuerySelection>>,
     pub prepared: Option<Arc<PreparedLexical>>,
 }
@@ -335,8 +1130,26 @@ impl QueryCacheState {
         self.selections.clear();
         self.selection_order.clear();
         self.selection_docs = 0;
+        self.latest_selection_by_scope.clear();
         self.all_selection = None;
         self.prepared = None;
+    }
+
+    pub fn clear_fts_postings_indexes(&mut self) {
+        if self.indexes.is_empty() {
+            return;
+        }
+        let mut keep_order = Vec::with_capacity(self.order.len());
+        for k in self.order.drain(..) {
+            if k.contains("\npostings:") {
+                if let Some(removed) = self.indexes.remove(&k) {
+                    self.documents = self.documents.saturating_sub(removed.docs.len());
+                }
+            } else {
+                keep_order.push(k);
+            }
+        }
+        self.order = keep_order;
     }
 
     pub fn lexical_capacity(&self) -> usize {
@@ -575,6 +1388,10 @@ pub(crate) fn candidates(
     out
 }
 
+pub(crate) fn scope_filter_key(req: &QueryRequest, derived_gen: &str) -> String {
+    search_key("", req, derived_gen)
+}
+
 pub(crate) fn search_key(hash: &str, req: &QueryRequest, derived_gen: &str) -> String {
     let ids: Option<Vec<String>> = req.input.get("ids").and_then(|v| {
         v.as_array().map(|arr| {
@@ -676,18 +1493,86 @@ struct IndexDocument {
     at: Option<DateTime<FixedOffset>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimeOrderKey {
+    has_time: bool,
+    utc_nanos: i128,
+    id: String,
+}
+
+impl TimeOrderKey {
+    fn from_time_and_id(at: Option<DateTime<FixedOffset>>, id: String) -> Self {
+        match at {
+            Some(dt) => {
+                let utc = dt.to_utc();
+                let nanos = (utc.timestamp() as i128) * 1_000_000_000
+                    + (utc.timestamp_subsec_nanos() as i128);
+                Self {
+                    has_time: true,
+                    utc_nanos: nanos,
+                    id,
+                }
+            }
+            None => Self {
+                has_time: false,
+                utc_nanos: i128::MIN,
+                id,
+            },
+        }
+    }
+}
+
+impl Ord for TimeOrderKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .has_time
+            .cmp(&self.has_time)
+            .then_with(|| other.utc_nanos.cmp(&self.utc_nanos))
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for TimeOrderKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Default)]
+struct IntScoreScratch {
+    stamp: Vec<u32>,
+    scores: Vec<i64>,
+    touched: Vec<u32>,
+    gen: u32,
+}
+
+thread_local! {
+    static INT_SCORE_SCRATCH: std::cell::RefCell<IntScoreScratch> =
+        std::cell::RefCell::new(IntScoreScratch::default());
+}
+
+#[derive(Debug, Clone, Default)]
 pub(crate) struct DerivedIndex {
     pub generation: String,
     pub docs: Vec<QueryDoc>,
+    alive: Vec<bool>,
+    pub active_count: usize,
+    tombstones: usize,
+    id_to_slot: HashMap<String, u32>,
+    version_to_slot: HashMap<i64, u32>,
     meta: HashMap<String, IndexDocument>,
-    entities: HashMap<String, Vec<String>>,
+    entities: HashMap<String, Vec<u32>>,
+    entity_counts: HashMap<String, usize>,
+    slot_entities: Vec<Box<[String]>>,
     known: HashMap<String, bool>,
-    words: HashMap<String, Vec<String>>,
+    words: HashMap<String, Vec<u32>>,
     pub links: HashMap<String, Vec<Link>>,
     pub replacements: HashMap<String, Vec<Link>>,
     pub recent: Vec<String>,
-    named: HashMap<String, Vec<String>>,
+    time_set: BTreeSet<TimeOrderKey>,
+    named_lower: Vec<Box<[String]>>,
+    link_source_slots: Vec<u32>,
+    has_doc_links: bool,
 }
 
 fn parse_time(value: &str) -> Result<DateTime<FixedOffset>, ()> {
@@ -816,8 +1701,7 @@ fn decode_vec_field<T: for<'de> Deserialize<'de>>(
     }
 }
 
-fn decode_index_metadata_from_record_json(raw: &str) -> Option<IndexMetadata> {
-    let top_val: JsonValue = serde_json::from_str(raw).ok()?;
+fn decode_index_metadata_from_value(top_val: &JsonValue) -> Option<IndexMetadata> {
     let top = top_val.as_object()?;
     let mut meta = IndexMetadata::default();
     if let Some(v) = top.get("version") {
@@ -845,6 +1729,11 @@ fn decode_index_metadata_from_record_json(raw: &str) -> Option<IndexMetadata> {
         }
     }
     Some(meta)
+}
+
+fn decode_index_metadata_from_record_json(raw: &str) -> Option<IndexMetadata> {
+    let top_val: JsonValue = serde_json::from_str(raw).ok()?;
+    decode_index_metadata_from_value(&top_val)
 }
 
 fn posix_ext(p: &str) -> &str {
@@ -1099,10 +1988,36 @@ struct TraversalStep {
 }
 
 impl DerivedIndex {
+    #[inline]
+    fn is_slot_alive(&self, slot: usize) -> bool {
+        self.alive.get(slot).copied().unwrap_or(false)
+    }
+
+    pub fn active_docs(&self) -> Vec<QueryDoc> {
+        if self.tombstones == 0 {
+            return self.docs.clone();
+        }
+        let mut out = Vec::with_capacity(self.active_count);
+        for (i, d) in self.docs.iter().enumerate() {
+            if self.is_slot_alive(i) {
+                out.push(d.clone());
+            }
+        }
+        out
+    }
+
     fn build_links(&mut self) {
-        let docs_by_id: HashMap<&str, &QueryDoc> =
-            self.docs.iter().map(|r| (r.id.as_str(), r)).collect();
-        for source in &self.docs {
+        self.links.clear();
+        self.replacements.clear();
+        if self.link_source_slots.is_empty() {
+            return;
+        }
+        for &src_slot_u32 in &self.link_source_slots {
+            let src_slot = src_slot_u32 as usize;
+            if !self.is_slot_alive(src_slot) {
+                continue;
+            }
+            let source = &self.docs[src_slot];
             let Some(doc_entry) = self.meta.get(&source.id) else {
                 continue;
             };
@@ -1127,9 +2042,14 @@ impl DerivedIndex {
             }
             let source_ver = meta.version;
             for link in links_buf {
-                let Some(&target) = docs_by_id.get(link.id.as_str()) else {
+                let Some(&target_slot_u32) = self.id_to_slot.get(link.id.as_str()) else {
                     continue;
                 };
+                let target_slot = target_slot_u32 as usize;
+                if !self.is_slot_alive(target_slot) {
+                    continue;
+                }
+                let target = &self.docs[target_slot];
                 let target_ver = self.meta.get(&link.id).map(|d| d.meta.version).unwrap_or(0);
                 if link.id == source.id
                     || link.version < 1
@@ -1172,43 +2092,313 @@ impl DerivedIndex {
         }
     }
 
-    fn newest(&self, n: usize) -> Vec<String> {
-        let newer = |a: &String, b: &String| -> Ordering {
-            let ta = self.meta.get(a).and_then(|d| d.at);
-            let tb = self.meta.get(b).and_then(|d| d.at);
-            let c = compare_opt_time(tb, ta);
-            if c != Ordering::Equal {
-                c
-            } else {
-                a.cmp(b)
-            }
-        };
-        let mut out: Vec<String> = Vec::with_capacity(n + 1);
-        for r in &self.docs {
-            if out.len() == n && newer(&r.id, &out[n - 1]).is_ge() {
-                continue;
-            }
-            let at = match out.binary_search_by(|probe| newer(probe, &r.id)) {
-                Ok(idx) | Err(idx) => idx,
-            };
-            out.insert(at, r.id.clone());
-            if out.len() > n {
-                out.truncate(n);
-            }
-        }
-        out
+    fn refresh_recent_from_time_set(&mut self, n: usize) {
+        self.recent = self
+            .time_set
+            .iter()
+            .take(n)
+            .map(|k| k.id.clone())
+            .collect();
     }
 
-    fn word_rank(&self, query: &str) -> Vec<String> {
-        let mut scores: HashMap<String, i64> = HashMap::new();
-        for term in tokenize(query) {
-            if let Some(ids) = self.words.get(&term) {
-                for id in ids {
-                    *scores.entry(id.clone()).or_insert(0) += 1;
+    fn insert_one_doc(&mut self, r: QueryDoc, meta: IndexMetadata, at: Option<DateTime<FixedOffset>>, policy: &IndexPolicy) {
+        let slot = self.docs.len() as u32;
+        let need_entities = policy.entities || policy.traversal;
+        let need_words = policy.lexical || policy.traversal;
+
+        let mut accepted_ents: Vec<String> = Vec::new();
+        let mut lowered_ents: Vec<String> = Vec::new();
+        if need_entities {
+            let entities: Vec<String> = if meta.entities.is_empty()
+                && meta.aliases.is_empty()
+                && meta.derived_entities.is_empty()
+                && meta.derived_aliases.is_empty()
+            {
+                r.plain_entities().to_vec()
+            } else {
+                let mut ents = if meta.entities.is_empty() && meta.aliases.is_empty() {
+                    r.plain_entities().to_vec()
+                } else {
+                    let provided = merge_entities(&meta.entities, &meta.aliases);
+                    resolve_entities(&r.search_text, &provided, EntityMode::Merge)
+                };
+                if !meta.derived_entities.is_empty() || !meta.derived_aliases.is_empty() {
+                    let mut combined = meta.derived_entities.clone();
+                    combined.extend(meta.derived_aliases.iter().cloned());
+                    ents = merge_entities(&ents, &combined);
+                }
+                ents
+            };
+            let take = entities.len().min(64);
+            let mut seen_low: HashSet<String> = HashSet::new();
+            for entity in entities.into_iter().take(take) {
+                if entity.len() <= 200 {
+                    self.entities
+                        .entry(entity.clone())
+                        .or_default()
+                        .push(slot);
+                    *self.entity_counts.entry(entity.clone()).or_insert(0) += 1;
+                    self.known.insert(entity.clone(), true);
+                    if policy.traversal {
+                        let low = crate::types::go_strings_to_lower(&entity);
+                        if seen_low.insert(low.clone()) {
+                            lowered_ents.push(low);
+                        }
+                    }
+                    accepted_ents.push(entity);
                 }
             }
         }
-        ordered_scores(&scores)
+        if need_words {
+            for word in r.nlp_words() {
+                if let Some(list) = self.words.get_mut(word.as_str()) {
+                    list.push(slot);
+                } else {
+                    self.words.insert(word.clone(), vec![slot]);
+                }
+            }
+        }
+        if !meta.links.is_empty() || meta.supersedes.is_some() {
+            self.link_source_slots.push(slot);
+        }
+        if policy.recency {
+            self.time_set
+                .insert(TimeOrderKey::from_time_and_id(at, r.id.clone()));
+        }
+        if r.version_id > 0 {
+            self.version_to_slot.insert(r.version_id, slot);
+        }
+        self.id_to_slot.insert(r.id.clone(), slot);
+        self.meta.insert(r.id.clone(), IndexDocument { meta, at });
+        self.slot_entities.push(accepted_ents.into_boxed_slice());
+        self.named_lower.push(lowered_ents.into_boxed_slice());
+        self.alive.push(true);
+        self.docs.push(r);
+        self.active_count += 1;
+    }
+
+    pub(crate) fn apply_fts_token_counts(&mut self, indexed: &[(i64, i64)]) {
+        for &(ver, tok_cnt) in indexed {
+            if let Some(&slot_u32) = self.version_to_slot.get(&ver) {
+                let slot = slot_u32 as usize;
+                if self.is_slot_alive(slot) && self.docs[slot].token_count != tok_cnt {
+                    self.docs[slot] = self.docs[slot].with_token_count(tok_cnt);
+                }
+            }
+        }
+    }
+
+    fn remove_one_doc_by_id(&mut self, id: &str, policy: &IndexPolicy) {
+        let Some(slot_u32) = self.id_to_slot.remove(id) else {
+            return;
+        };
+        let slot = slot_u32 as usize;
+        if !self.is_slot_alive(slot) {
+            return;
+        }
+        let old_ver = self.docs[slot].version_id;
+        if old_ver > 0 {
+            self.version_to_slot.remove(&old_ver);
+        }
+        self.alive[slot] = false;
+        self.tombstones += 1;
+        self.active_count = self.active_count.saturating_sub(1);
+        if let Some(old_meta) = self.meta.remove(id) {
+            if policy.recency {
+                self.time_set.remove(&TimeOrderKey::from_time_and_id(
+                    old_meta.at,
+                    id.to_string(),
+                ));
+            }
+        }
+        for ent in self.slot_entities[slot].iter() {
+            if let Some(cnt) = self.entity_counts.get_mut(ent.as_str()) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.entity_counts.remove(ent.as_str());
+                    self.known.remove(ent.as_str());
+                }
+            }
+        }
+    }
+
+    pub fn advance_with_deltas(
+        &mut self,
+        deltas: &[CommitDelta],
+        req: &QueryRequest,
+        derived_gen: &str,
+    ) -> StoreResult<Option<(bool, Vec<QueryDoc>)>> {
+        if !derived_gen.is_empty() || !self.generation.is_empty() || self.has_doc_links {
+            return Ok(None);
+        }
+        let Some(ref policy) = req.index else {
+            return Ok(None);
+        };
+        for d in deltas {
+            for doc in &d.upserted_docs {
+                if !doc.has_preextracted_meta() {
+                    return Ok(None);
+                }
+                if let Some(m) = doc.base_index_meta() {
+                    if !m.supersedes_docs.is_empty() || !m.wiki_refs.is_empty() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        let mut filter_req = req.clone();
+        if policy.temporal {
+            filter_req.input.remove("since");
+            filter_req.input.remove("until");
+        }
+        let (since, until) = if policy.temporal {
+            time_bounds(&req.input)?
+        } else {
+            (None, None)
+        };
+
+        let mut pure_append = self.tombstones == 0;
+        let mut added_docs: Vec<QueryDoc> = Vec::new();
+        let mut any_changed = false;
+
+        for d in deltas {
+            if !d.removed_ids.is_empty() {
+                pure_append = false;
+                for rem_id in &d.removed_ids {
+                    if self.id_to_slot.contains_key(rem_id) {
+                        self.remove_one_doc_by_id(rem_id, policy);
+                        any_changed = true;
+                    }
+                }
+            }
+            let matching = candidates(&d.upserted_docs, &filter_req, None, "", true);
+            for r in matching {
+                if (self.docs.len() as u64) >= (u32::MAX as u64) {
+                    return Ok(None);
+                }
+                if self.id_to_slot.contains_key(&r.id) {
+                    pure_append = false;
+                    self.remove_one_doc_by_id(&r.id, policy);
+                }
+                let meta = r.base_index_meta().cloned().unwrap_or_default();
+                let at = index_time(&r, &meta);
+                if policy.temporal {
+                    if let Some(s) = since {
+                        if compare_opt_time(at, Some(s)).is_lt() {
+                            continue;
+                        }
+                    }
+                    if let Some(u) = until {
+                        if compare_opt_time(at, Some(u)).is_gt() {
+                            continue;
+                        }
+                    }
+                }
+                added_docs.push(r.clone());
+                self.insert_one_doc(r, meta, at, policy);
+                any_changed = true;
+            }
+        }
+
+        if self.tombstones > self.active_count && self.tombstones > 256 {
+            return Ok(None);
+        }
+        if any_changed {
+            if policy.relations || policy.supersedes || policy.traversal {
+                self.build_links();
+            }
+            if policy.recency {
+                self.refresh_recent_from_time_set(RECALL_ANCHORS);
+            }
+        }
+        Ok(Some((pure_append, added_docs)))
+    }
+
+    fn rank_slot_postings_limited<'a>(
+        &self,
+        term_lists: impl IntoIterator<Item = &'a [u32]>,
+        limit: usize,
+    ) -> (Vec<String>, usize) {
+        INT_SCORE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let num_slots = self.docs.len();
+            if sc.stamp.len() < num_slots {
+                sc.stamp.resize(num_slots, 0);
+                sc.scores.resize(num_slots, 0);
+            }
+            sc.gen = sc.gen.wrapping_add(1);
+            if sc.gen == 0 {
+                sc.stamp.fill(0);
+                sc.gen = 1;
+            }
+            let gen = sc.gen;
+            sc.touched.clear();
+            let has_tombstones = self.tombstones > 0;
+
+            for list in term_lists {
+                for &slot_u32 in list {
+                    let slot = slot_u32 as usize;
+                    if has_tombstones && !self.alive[slot] {
+                        continue;
+                    }
+                    if sc.stamp[slot] == gen {
+                        sc.scores[slot] += 1;
+                    } else {
+                        sc.stamp[slot] = gen;
+                        sc.scores[slot] = 1;
+                        sc.touched.push(slot_u32);
+                    }
+                }
+            }
+
+            let total_hits = sc.touched.len();
+            if total_hits == 0 {
+                return (Vec::new(), 0);
+            }
+            let mut ranked_slots: Vec<(u32, i64)> = sc
+                .touched
+                .iter()
+                .map(|&s| (s, sc.scores[s as usize]))
+                .collect();
+            let cmp_slot = |&(sa, ca): &(u32, i64), &(sb, cb): &(u32, i64)| -> Ordering {
+                cb.cmp(&ca)
+                    .then_with(|| self.docs[sa as usize].id.cmp(&self.docs[sb as usize].id))
+            };
+            if limit > 0 && ranked_slots.len() > limit {
+                ranked_slots.select_nth_unstable_by(limit - 1, cmp_slot);
+                ranked_slots.truncate(limit);
+            }
+            ranked_slots.sort_by(cmp_slot);
+            let out = ranked_slots
+                .into_iter()
+                .map(|(s, _)| self.docs[s as usize].id.clone())
+                .collect();
+            (out, total_hits)
+        })
+    }
+
+    fn word_rank(&self, query: &str) -> Vec<String> {
+        self.word_rank_limited(query, 0).0
+    }
+
+    fn word_rank_limited(&self, query: &str, limit: usize) -> (Vec<String>, usize) {
+        let terms = tokenize(query);
+        if terms.is_empty() || self.docs.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let mut lists: Vec<&[u32]> = Vec::with_capacity(terms.len());
+        for term in &terms {
+            if let Some(slots) = self.words.get(term) {
+                if !slots.is_empty() {
+                    lists.push(slots.as_slice());
+                }
+            }
+        }
+        if lists.is_empty() {
+            return (Vec::new(), 0);
+        }
+        self.rank_slot_postings_limited(lists, limit)
     }
 
     fn query_entities(&self, query: &str, raw: Option<&JsonValue>) -> (Vec<String>, Vec<String>) {
@@ -1220,21 +2410,41 @@ impl DerivedIndex {
     }
 
     fn entity_rank(&self, query: &str, raw: Option<&JsonValue>) -> Vec<String> {
+        self.entity_rank_limited(query, raw, 0).0
+    }
+
+    fn entity_rank_limited(
+        &self,
+        query: &str,
+        raw: Option<&JsonValue>,
+        limit: usize,
+    ) -> (Vec<String>, usize) {
+        if self.docs.is_empty() {
+            return (Vec::new(), 0);
+        }
         let (entities, explicit) = self.query_entities(query, raw);
-        let mut scores: HashMap<String, i64> = HashMap::new();
-        let hot_limit = 20usize.max(self.docs.len() / 5);
-        for entity in entities {
-            let Some(ids) = self.entities.get(&entity) else {
+        let hot_limit = 20usize.max(self.active_count / 5);
+        let mut lists: Vec<&[u32]> = Vec::with_capacity(entities.len());
+        for entity in &entities {
+            let Some(slots) = self.entities.get(entity) else {
                 continue;
             };
-            if ids.len() > hot_limit && !explicit.contains(&entity) {
+            let live_cnt = self
+                .entity_counts
+                .get(entity)
+                .copied()
+                .unwrap_or(slots.len());
+            if live_cnt > hot_limit && !explicit.contains(entity) {
                 continue;
             }
-            for id in ids {
-                *scores.entry(id.clone()).or_insert(0) += 1;
+            if !slots.is_empty() {
+                lists.push(slots.as_slice());
             }
         }
-        ordered_scores(&scores)
+        if lists.is_empty() {
+            return (Vec::new(), 0);
+        }
+        self.rank_slot_postings_limited(lists, limit)
     }
 
     fn related(
@@ -1278,7 +2488,16 @@ impl DerivedIndex {
         let mut ids: Vec<String> = if seeds.is_empty()
             && (input.contains_key("since") || input.contains_key("until"))
         {
-            self.docs.iter().map(|r| r.id.clone()).collect()
+            if self.tombstones == 0 {
+                self.docs.iter().map(|r| r.id.clone()).collect()
+            } else {
+                self.docs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| self.is_slot_alive(i))
+                    .map(|(_, r)| r.id.clone())
+                    .collect()
+            }
         } else {
             seeds.to_vec()
         };
@@ -1489,12 +2708,25 @@ impl DerivedIndex {
         let mut ids: Vec<String> = best.keys().cloned().collect();
         ids.sort();
 
-        let mut keyword: HashMap<String, usize> = HashMap::with_capacity(best.len());
-        for token in q_tokens {
-            if let Some(doc_ids) = self.words.get(token) {
-                for id in doc_ids {
-                    if best.contains_key(id) {
-                        *keyword.entry(id.clone()).or_insert(0) += 1;
+        let mut keyword_by_slot: HashMap<u32, usize> = HashMap::new();
+        if !q_tokens.is_empty() && !self.docs.is_empty() {
+            let mut best_slots: HashSet<u32> = HashSet::with_capacity(best.len());
+            for id in best.keys() {
+                if let Some(&slot) = self.id_to_slot.get(id.as_str()) {
+                    if self.is_slot_alive(slot as usize) {
+                        best_slots.insert(slot);
+                    }
+                }
+            }
+            if !best_slots.is_empty() {
+                keyword_by_slot.reserve(best_slots.len());
+                for token in q_tokens {
+                    if let Some(doc_slots) = self.words.get(token) {
+                        for &slot in doc_slots {
+                            if best_slots.contains(&slot) {
+                                *keyword_by_slot.entry(slot).or_insert(0) += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -1506,30 +2738,32 @@ impl DerivedIndex {
             .collect();
         let tok_denom = q_tokens.len() as f64;
         let ent_denom = (entities_lower.len().max(1)) as f64;
-        let mut seen_entities: HashSet<String> = HashSet::new();
         let mut candidates_map: HashMap<String, RecallSignals> = HashMap::with_capacity(best.len());
 
         for id in &ids {
+            let slot_opt = self
+                .id_to_slot
+                .get(id.as_str())
+                .copied()
+                .filter(|&s| self.is_slot_alive(s as usize));
             let mut signals = RecallSignals {
                 similarity: similar.map_or(0.0, |s| s.of(id)),
                 graph: best[id],
                 keyword: 0.0,
                 entity: 0.0,
             };
-            if !q_tokens.is_empty() {
-                signals.keyword = (keyword.get(id).copied().unwrap_or(0) as f64) / tok_denom;
-            }
-            if !entities_lower.is_empty() {
-                if let Some(named_list) = self.named.get(id) {
+            if let Some(slot) = slot_opt {
+                if !q_tokens.is_empty() {
+                    signals.keyword =
+                        (keyword_by_slot.get(&slot).copied().unwrap_or(0) as f64) / tok_denom;
+                }
+                if !entities_lower.is_empty() {
+                    let named_list = &self.named_lower[slot as usize];
                     if !named_list.is_empty() {
-                        seen_entities.clear();
-                        let mut matched = 0usize;
-                        for ent in named_list {
-                            let low = crate::types::go_strings_to_lower(ent);
-                            if entities_lower.contains(&low) && seen_entities.insert(low) {
-                                matched += 1;
-                            }
-                        }
+                        let matched = named_list
+                            .iter()
+                            .filter(|low| entities_lower.contains(low.as_str()))
+                            .count();
                         signals.entity = (matched as f64) / ent_denom;
                     }
                 }
@@ -1605,11 +2839,90 @@ impl DerivedIndex {
 
 // ======================= Session Neighbors Cache =======================
 
+const MAX_SESSION_DELTA_DOCS: usize = 256;
+
 #[derive(Debug, Default)]
-pub(crate) struct Sessions {
+struct SessionsBase {
     key: HashMap<String, String>,
     sessions: HashMap<String, Vec<String>>,
     position: HashMap<String, usize>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Sessions {
+    base: Arc<SessionsBase>,
+    delta_docs: HashMap<String, (String, usize)>,
+    delta_tails: HashMap<String, Vec<String>>,
+}
+
+impl Sessions {
+    fn lookup_doc<'a>(&'a self, id: &str) -> Option<(&'a str, usize)> {
+        if let Some((sk, pos)) = self.delta_docs.get(id) {
+            return Some((sk.as_str(), *pos));
+        }
+        let sk = self.base.key.get(id)?;
+        let pos = *self.base.position.get(id)?;
+        Some((sk.as_str(), pos))
+    }
+
+    fn session_len(&self, sk: &str) -> usize {
+        let base_len = self.base.sessions.get(sk).map_or(0, |v| v.len());
+        let tail_len = self.delta_tails.get(sk).map_or(0, |v| v.len());
+        base_len + tail_len
+    }
+
+    fn session_at<'a>(&'a self, sk: &str, idx: usize) -> &'a str {
+        let base_slice = self.base.sessions.get(sk).map_or(&[][..], |v| v.as_slice());
+        if idx < base_slice.len() {
+            base_slice[idx].as_str()
+        } else {
+            self.delta_tails[sk][idx - base_slice.len()].as_str()
+        }
+    }
+
+    fn try_append_deltas(&self, deltas: &[CommitDelta], scope: &Scope) -> Option<Sessions> {
+        let source_set: Option<HashSet<&str>> = if scope.source_ids.len() > 4 {
+            Some(scope.source_ids.iter().map(|s| s.as_str()).collect())
+        } else {
+            None
+        };
+        let mut next = self.clone();
+        for d in deltas {
+            if !d.removed_ids.is_empty() {
+                return None;
+            }
+            for r in &d.upserted_docs {
+                if !r.has_preextracted_meta() {
+                    return None;
+                }
+                if r.state != "active"
+                    || matches!(
+                        r.kind.as_str(),
+                        "memory-document" | "memory-index" | "memory-source"
+                    )
+                    || !visible_with_source_set(r, scope, source_set.as_ref())
+                {
+                    continue;
+                }
+                if next.lookup_doc(&r.id).is_some() {
+                    return None;
+                }
+                if let Some(sk_str) = r.session_key() {
+                    let pos = next.session_len(sk_str);
+                    next.delta_tails
+                        .entry(sk_str.to_string())
+                        .or_default()
+                        .push(r.id.clone());
+                    next.delta_docs
+                        .insert(r.id.clone(), (sk_str.to_string(), pos));
+                    if next.delta_docs.len() > MAX_SESSION_DELTA_DOCS {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(next)
+    }
 }
 
 const SESSION_ENTRIES: usize = 8;
@@ -1619,6 +2932,7 @@ struct SessionCacheInner {
     entries: HashMap<String, Arc<Sessions>>,
     order: Vec<String>,
     loading: HashSet<String>,
+    latest_by_scope: HashMap<String, (i64, Arc<Sessions>)>,
 }
 
 #[derive(Default)]
@@ -1628,6 +2942,30 @@ pub(crate) struct SessionCache {
 }
 
 impl SessionCache {
+    pub fn clear(&self) {
+        let mut st = self.mu.lock();
+        st.entries.clear();
+        st.order.clear();
+        st.latest_by_scope.clear();
+    }
+
+    pub fn latest_for_scope(&self, scope_only_key: &str) -> Option<(i64, Arc<Sessions>)> {
+        self.mu.lock().latest_by_scope.get(scope_only_key).cloned()
+    }
+
+    pub fn record_latest_for_scope(&self, scope_only_key: String, rev: i64, sessions: Arc<Sessions>) {
+        let mut st = self.mu.lock();
+        if st
+            .latest_by_scope
+            .get(&scope_only_key)
+            .is_none_or(|(prev_rev, _)| rev >= *prev_rev)
+        {
+            if st.latest_by_scope.len() >= 16 && !st.latest_by_scope.contains_key(&scope_only_key) {
+                st.latest_by_scope.clear();
+            }
+            st.latest_by_scope.insert(scope_only_key, (rev, sessions));
+        }
+    }
     pub fn get(
         &self,
         key: &str,
@@ -1682,6 +3020,10 @@ impl SessionCache {
             return Ok(built);
         }
     }
+}
+
+fn build_session_only_scope_key(scope: &Scope) -> String {
+    build_session_scope_cache_key("", scope)
 }
 
 fn build_session_scope_cache_key(hash: &str, scope: &Scope) -> String {
@@ -1770,12 +3112,511 @@ impl Store {
         self.index_state.cache.lock().clone()
     }
 
+    pub(crate) fn effective_lexical_and_derived_cache(&self) -> Arc<QueryCache> {
+        self.cache()
+            .unwrap_or_else(|| Arc::clone(&self.index_state.fallback_cache))
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn enable_fresh_query_cache(&self) -> Arc<QueryCache> {
+        self.index_state.clear_fallback_cache();
         let c = Arc::new(QueryCache::new());
         *self.index_state.cache.lock() = Some(Arc::clone(&c));
         c
+    }
+
+    pub(crate) fn ensure_live_corpus_synced(
+        &self,
+        conn: &Connection,
+        live_rev: i64,
+        live_hash: &str,
+    ) -> StoreResult<()> {
+        let prev_rev_opt = {
+            let mut lc = self.index_state.live_corpus.lock();
+            if lc.initialized && lc.rev == live_rev && lc.hash == live_hash {
+                if self.fts && lc.unindexed_fts_count > 0 {
+                    let db_max: i64 = conn
+                        .prepare_cached("SELECT COALESCE(MAX(version_id),0) FROM lexical_documents")?
+                        .query_row([], |r| r.get(0))?;
+                    if db_max > lc.last_fts_max_version {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT version_id, token_count FROM lexical_documents WHERE version_id > ?1",
+                        )?;
+                        let mut rows = stmt.query(params![lc.last_fts_max_version])?;
+                        let mut pairs = Vec::new();
+                        while let Some(row) = rows.next()? {
+                            pairs.push((row.get(0)?, row.get(1)?));
+                        }
+                        if !pairs.is_empty() {
+                            lc.apply_fts_token_counts(&pairs);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if lc.initialized && live_rev > lc.rev && (live_rev - lc.rev) <= 256 {
+                Some((lc.rev, lc.hash.clone()))
+            } else {
+                None
+            }
+        };
+
+        if let Some((prev_rev, prev_hash)) = prev_rev_opt {
+            let (removed_ids, upserted_docs) =
+                self.query_records_delta_since(conn, prev_rev, live_rev)?;
+            let mut lc = self.index_state.live_corpus.lock();
+            if lc.initialized && lc.rev == prev_rev && lc.hash == prev_hash {
+                lc.apply_delta(
+                    CommitDelta {
+                        from_rev: prev_rev,
+                        to_rev: live_rev,
+                        to_hash: live_hash.to_string(),
+                        removed_ids,
+                        upserted_docs,
+                    },
+                    self.fts,
+                );
+                return Ok(());
+            }
+            if lc.initialized && lc.rev == live_rev && lc.hash == live_hash {
+                return Ok(());
+            }
+        }
+
+        let docs = self.query_records_docs_at(conn, live_rev)?;
+        let mut lc = self.index_state.live_corpus.lock();
+        if !(lc.initialized && lc.rev == live_rev && lc.hash == live_hash) {
+            lc.reset_from_docs(live_rev, live_hash.to_string(), docs, self.fts);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn live_corpus_existing_seqs(
+        &self,
+        rev: i64,
+        hash: &str,
+        values: &[InternalRecord],
+    ) -> Option<HashMap<String, i64>> {
+        let lc = self.index_state.live_corpus.lock();
+        if !lc.initialized || lc.rev != rev || lc.hash != hash {
+            return None;
+        }
+        let mut out = HashMap::new();
+        for r in values {
+            if let Some(&seq) = lc.id_to_seq.get(&r.id) {
+                out.insert(r.id.clone(), seq);
+            }
+        }
+        Some(out)
+    }
+
+    pub(crate) fn stage_live_corpus_delta(&self, delta: StagedCorpusDelta) {
+        self.index_state.live_corpus.lock().staged = Some(delta);
+    }
+
+    pub(crate) fn abort_staged_live_corpus(&self) {
+        self.index_state.live_corpus.lock().staged = None;
+    }
+
+    pub(crate) fn commit_staged_live_corpus(&self) {
+        let mut lc = self.index_state.live_corpus.lock();
+        let Some(staged) = lc.staged.take() else {
+            return;
+        };
+        if lc.initialized && lc.rev == staged.from_rev && lc.hash == staged.from_hash {
+            if staged.to_max_seq > lc.max_seq {
+                lc.max_seq = staged.to_max_seq;
+            }
+            lc.apply_delta(
+                CommitDelta {
+                    from_rev: staged.from_rev,
+                    to_rev: staged.to_rev,
+                    to_hash: staged.to_hash,
+                    removed_ids: staged.removed_ids,
+                    upserted_docs: staged.upserted_docs,
+                },
+                self.fts,
+            );
+        }
+    }
+
+    pub(crate) fn live_corpus_deltas_between(
+        &self,
+        from_rev: i64,
+        to_rev: i64,
+        to_hash: &str,
+    ) -> Option<Vec<CommitDelta>> {
+        self.index_state
+            .live_corpus
+            .lock()
+            .deltas_between(from_rev, to_rev, to_hash)
+    }
+
+    pub(crate) fn on_lexical_versions_indexed(&self, indexed: &[(i64, i64)]) {
+        if indexed.is_empty() {
+            return;
+        }
+        {
+            let mut lc = self.index_state.live_corpus.lock();
+            if lc.initialized {
+                lc.apply_fts_token_counts(indexed);
+            }
+        }
+        if let Some(c) = self.cache() {
+            let mut st = c.mu.lock();
+            st.lexical_build += 1;
+            st.prepared = None;
+            st.clear_fts_postings_indexes();
+            if let Some(mut all_sel) = st.all_selection.take() {
+                Arc::make_mut(&mut all_sel).apply_fts_token_counts(indexed);
+                if let Some(mut snap_arc) = st.snapshot.take() {
+                    if snap_arc.len() == all_sel.docs.len() {
+                        let snap_mut = Arc::make_mut(&mut snap_arc);
+                        for &(ver, _) in indexed {
+                            if let Some(&idx) = all_sel.wanted.get(&ver) {
+                                if snap_mut.get(idx).is_some_and(|d| d.version_id == ver) {
+                                    snap_mut[idx] = all_sel.docs[idx].clone();
+                                }
+                            }
+                        }
+                    }
+                    st.snapshot = Some(snap_arc);
+                }
+                st.all_selection = Some(all_sel);
+            }
+            let keys: Vec<String> = st.selections.keys().cloned().collect();
+            for k in keys {
+                if let Some(mut sel) = st.selections.remove(&k) {
+                    let shares_all = st
+                        .all_selection
+                        .as_ref()
+                        .is_some_and(|a| Arc::ptr_eq(&sel, a));
+                    if !shares_all {
+                        Arc::make_mut(&mut sel).apply_fts_token_counts(indexed);
+                    }
+                    st.selections.insert(k, sel);
+                }
+            }
+            for di in st.derived.values_mut() {
+                Arc::make_mut(di).apply_fts_token_counts(indexed);
+            }
+        } else {
+            let mut st = self.index_state.fallback_cache.mu.lock();
+            for di in st.derived.values_mut() {
+                Arc::make_mut(di).apply_fts_token_counts(indexed);
+            }
+        }
+    }
+
+    pub(crate) fn fast_count_active_source_documents(
+        &self,
+        conn: &Connection,
+        rev: i64,
+        source_id: &str,
+    ) -> StoreResult<Option<usize>> {
+        {
+            let lc = self.index_state.live_corpus.lock();
+            if lc.initialized {
+                if lc.rev == rev {
+                    return Ok(Some(
+                        lc.active_docs_by_source.get(source_id).copied().unwrap_or(0),
+                    ));
+                }
+                if let Some(ref staged) = lc.staged {
+                    if staged.to_rev == rev && lc.rev == staged.from_rev {
+                        let mut count = lc
+                            .active_docs_by_source
+                            .get(source_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let mut removed_checked: HashSet<&str> = HashSet::new();
+                        for rem_id in &staged.removed_ids {
+                            if removed_checked.insert(rem_id.as_str()) {
+                                if let Some(&seq) = lc.id_to_seq.get(rem_id) {
+                                    if let Some(old) = lc.by_seq.get(&seq) {
+                                        if old.kind == "memory-document"
+                                            && !old.is_deleted_doc()
+                                            && old.data_source_id() == source_id
+                                        {
+                                            count = count.saturating_sub(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for doc in &staged.upserted_docs {
+                            if removed_checked.insert(doc.id.as_str()) {
+                                if let Some(&seq) = lc.id_to_seq.get(&doc.id) {
+                                    if let Some(old) = lc.by_seq.get(&seq) {
+                                        if old.kind == "memory-document"
+                                            && !old.is_deleted_doc()
+                                            && old.data_source_id() == source_id
+                                        {
+                                            count = count.saturating_sub(1);
+                                        }
+                                    }
+                                }
+                            }
+                            if doc.kind == "memory-document"
+                                && !doc.is_deleted_doc()
+                                && doc.data_source_id() == source_id
+                            {
+                                count += 1;
+                            }
+                        }
+                        return Ok(Some(count));
+                    }
+                }
+            }
+        }
+        let (head_rev, head_hash) = resolve_revision(conn, "")?;
+        if head_rev == rev {
+            self.ensure_live_corpus_synced(conn, head_rev, &head_hash)?;
+            let lc = self.index_state.live_corpus.lock();
+            if lc.initialized && lc.rev == rev {
+                return Ok(Some(
+                    lc.active_docs_by_source.get(source_id).copied().unwrap_or(0),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn fast_count_active_documents_by_source(
+        &self,
+        conn: &Connection,
+        rev: i64,
+    ) -> StoreResult<Option<HashMap<String, usize>>> {
+        let (head_rev, head_hash) = resolve_revision(conn, "")?;
+        if head_rev != rev {
+            return Ok(None);
+        }
+        self.ensure_live_corpus_synced(conn, head_rev, &head_hash)?;
+        let lc = self.index_state.live_corpus.lock();
+        if lc.initialized && lc.rev == rev {
+            return Ok(Some(lc.active_docs_by_source.clone()));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn fast_active_source_record_ids(
+        &self,
+        conn: &Connection,
+        rev: i64,
+        rev_hash: &str,
+    ) -> StoreResult<Option<Vec<String>>> {
+        let (head_rev, head_hash) = resolve_revision(conn, "")?;
+        if head_rev != rev || head_hash != rev_hash {
+            return Ok(None);
+        }
+        self.ensure_live_corpus_synced(conn, head_rev, &head_hash)?;
+        let lc = self.index_state.live_corpus.lock();
+        if lc.initialized && lc.rev == rev && lc.hash == rev_hash {
+            return Ok(Some(lc.source_record_ids.values().cloned().collect()));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn fast_global_heads_for_sources(
+        &self,
+        conn: &Connection,
+        rev: i64,
+        rev_hash: &str,
+        source_ids: &[String],
+    ) -> StoreResult<Option<Vec<Head>>> {
+        let (head_rev, head_hash) = resolve_revision(conn, "")?;
+        if head_rev == rev && head_hash == rev_hash {
+            self.ensure_live_corpus_synced(conn, head_rev, &head_hash)?;
+        }
+        let lc = self.index_state.live_corpus.lock();
+        if !lc.initialized || lc.rev != rev || lc.hash != rev_hash {
+            return Ok(None);
+        }
+        if source_ids.len() == 1 {
+            let out = lc
+                .global_heads_by_source
+                .get(&source_ids[0])
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            return Ok(Some(out));
+        }
+        let mut seen = HashSet::with_capacity(source_ids.len());
+        let mut pairs: Vec<(i64, Head)> = Vec::new();
+        for sid in source_ids {
+            if seen.insert(sid.as_str()) {
+                if let Some(m) = lc.global_heads_by_source.get(sid) {
+                    for (&seq, h) in m {
+                        pairs.push((seq, h.clone()));
+                    }
+                }
+            }
+        }
+        pairs.sort_by_key(|(seq, _)| *seq);
+        Ok(Some(pairs.into_iter().map(|(_, h)| h).collect()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fast_build_unrestricted_source_status(
+        &self,
+        conn: &Connection,
+        rev: i64,
+        rev_hash: &str,
+        state: &crate::sources_records::SourceState,
+        value: &RecordValue,
+        completed: &BTreeMap<String, SourceProgress>,
+    ) -> StoreResult<Option<Source>> {
+        let source_id = state.spec.id.as_str();
+        {
+            let lc = self.index_state.live_corpus.lock();
+            if lc.initialized {
+                if lc.rev == rev && lc.hash == rev_hash {
+                    let docs = lc.active_docs_by_source.get(source_id).copied().unwrap_or(0);
+                    if let Some(hmap) = lc.global_heads_by_source.get(source_id) {
+                        return Ok(Some(crate::sources_records::build_source_status_from_iter(
+                            state,
+                            value,
+                            docs,
+                            Some(hmap.len()),
+                            hmap.values(),
+                            completed,
+                        )));
+                    }
+                    return Ok(Some(crate::sources_records::build_source_status_from_iter(
+                        state,
+                        value,
+                        docs,
+                        Some(0),
+                        std::iter::empty(),
+                        completed,
+                    )));
+                }
+                if let Some(ref staged) = lc.staged {
+                    if staged.to_rev == rev
+                        && staged.to_hash == rev_hash
+                        && lc.rev == staged.from_rev
+                    {
+                        let mut docs = lc.active_docs_by_source.get(source_id).copied().unwrap_or(0);
+                        let mut removed_seqs: HashSet<i64> = HashSet::new();
+                        let mut checked_ids: HashSet<&str> = HashSet::new();
+                        for rem_id in &staged.removed_ids {
+                            if checked_ids.insert(rem_id.as_str()) {
+                                if let Some(&seq) = lc.id_to_seq.get(rem_id) {
+                                    if let Some(old) = lc.by_seq.get(&seq) {
+                                        if old.data_source_id() == source_id {
+                                            if old.kind == "memory-document" && !old.is_deleted_doc()
+                                            {
+                                                docs = docs.saturating_sub(1);
+                                            } else if LiveCorpusState::is_global_head_doc(old) {
+                                                removed_seqs.insert(seq);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut staged_heads: Vec<(i64, Head)> = Vec::new();
+                        for doc in &staged.upserted_docs {
+                            if checked_ids.insert(doc.id.as_str()) {
+                                if let Some(&seq) = lc.id_to_seq.get(&doc.id) {
+                                    if let Some(old) = lc.by_seq.get(&seq) {
+                                        if old.data_source_id() == source_id {
+                                            if old.kind == "memory-document" && !old.is_deleted_doc()
+                                            {
+                                                docs = docs.saturating_sub(1);
+                                            } else if LiveCorpusState::is_global_head_doc(old) {
+                                                removed_seqs.insert(seq);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if doc.data_source_id() == source_id {
+                                if doc.kind == "memory-document" && !doc.is_deleted_doc() {
+                                    docs += 1;
+                                } else if LiveCorpusState::is_global_head_doc(doc) {
+                                    staged_heads.push((
+                                        doc.seq,
+                                        Head {
+                                            id: doc.id.clone(),
+                                            version: doc.version_id,
+                                            source_id: source_id.to_string(),
+                                            write_revision: doc.write_revision,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        let base_map = lc.global_heads_by_source.get(source_id);
+                        let base_kept = base_map.map_or(0, |m| {
+                            m.len().saturating_sub(
+                                removed_seqs.iter().filter(|s| m.contains_key(s)).count(),
+                            )
+                        });
+                        let total_heads = base_kept + staged_heads.len();
+                        if completed.is_empty() && state.spec.consolidation != "manual" {
+                            return Ok(Some(
+                                crate::sources_records::build_source_status_from_iter(
+                                    state,
+                                    value,
+                                    docs,
+                                    Some(total_heads),
+                                    std::iter::empty(),
+                                    completed,
+                                ),
+                            ));
+                        }
+                        let mut combined: BTreeMap<i64, Head> = BTreeMap::new();
+                        if let Some(m) = base_map {
+                            for (&seq, h) in m {
+                                if !removed_seqs.contains(&seq) {
+                                    combined.insert(seq, h.clone());
+                                }
+                            }
+                        }
+                        for (seq, h) in staged_heads {
+                            combined.insert(seq, h);
+                        }
+                        return Ok(Some(crate::sources_records::build_source_status_from_iter(
+                            state,
+                            value,
+                            docs,
+                            Some(combined.len()),
+                            combined.values(),
+                            completed,
+                        )));
+                    }
+                }
+            }
+        }
+
+        let (head_rev, head_hash) = resolve_revision(conn, "")?;
+        if head_rev == rev && head_hash == rev_hash {
+            self.ensure_live_corpus_synced(conn, head_rev, &head_hash)?;
+            let lc = self.index_state.live_corpus.lock();
+            if lc.initialized && lc.rev == rev && lc.hash == rev_hash {
+                let docs = lc.active_docs_by_source.get(source_id).copied().unwrap_or(0);
+                if let Some(hmap) = lc.global_heads_by_source.get(source_id) {
+                    return Ok(Some(crate::sources_records::build_source_status_from_iter(
+                        state,
+                        value,
+                        docs,
+                        Some(hmap.len()),
+                        hmap.values(),
+                        completed,
+                    )));
+                }
+                return Ok(Some(crate::sources_records::build_source_status_from_iter(
+                    state,
+                    value,
+                    docs,
+                    Some(0),
+                    std::iter::empty(),
+                    completed,
+                )));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn cached_vector(
@@ -1828,8 +3669,14 @@ impl Store {
         hash: &str,
     ) -> StoreResult<Arc<Vec<QueryDoc>>> {
         let cache_opt = self.cache();
-        let mut current = String::new();
-        let mut lexical_build = 0u64;
+        let (head_rev, current) = {
+            let conn = self.read_conn()?;
+            let pair = resolve_revision(&conn, "")?;
+            if pair.0 == rev && pair.1 == hash {
+                self.ensure_live_corpus_synced(&conn, pair.0, &pair.1)?;
+            }
+            pair
+        };
 
         struct SnapshotLoadGuard<'a> {
             cache: &'a QueryCache,
@@ -1845,24 +3692,13 @@ impl Store {
             }
         }
 
+        let mut lexical_build = 0u64;
         let mut load_guard: Option<SnapshotLoadGuard<'_>> = None;
+
         if let Some(ref c) = cache_opt {
             loop {
-                current = {
-                    let conn = self.read_conn()?;
-                    resolve_revision(&conn, "")?.1
-                };
                 let mut st = c.mu.lock();
                 lexical_build = st.lexical_build;
-                if st.current != current {
-                    st.current = current.clone();
-                    st.indexes.clear();
-                    st.order.clear();
-                    st.documents = 0;
-                    st.snapshot_hash.clear();
-                    st.snapshot = None;
-                    st.clear_selections();
-                }
                 if st.snapshot_hash == hash {
                     if let Some(ref snap) = st.snapshot {
                         return Ok(Arc::clone(snap));
@@ -1871,6 +3707,47 @@ impl Store {
                 if st.snapshot_loading {
                     c.cv.wait(&mut st);
                     continue;
+                }
+
+                if rev == head_rev && hash == current && st.snapshot_rev > 0 && st.snapshot_rev < rev
+                {
+                    let snap_prev_rev = st.snapshot_rev;
+                    if let Some(deltas) =
+                        self.live_corpus_deltas_between(snap_prev_rev, rev, hash)
+                    {
+                        let pure_append = deltas.iter().all(|d| d.removed_ids.is_empty());
+                        if pure_append {
+                            if let Some(mut snap_arc) = st.snapshot.take() {
+                                let snap_mut = Arc::make_mut(&mut snap_arc);
+                                for d in &deltas {
+                                    snap_mut.extend_from_slice(&d.upserted_docs);
+                                }
+                                st.current = current.clone();
+                                st.snapshot_rev = rev;
+                                st.snapshot_hash = hash.to_string();
+                                st.snapshot = Some(Arc::clone(&snap_arc));
+                                st.prepared = None;
+                                st.clear_fts_postings_indexes();
+                                if let Some(mut all_sel) = st.all_selection.take() {
+                                    let sel_mut = Arc::make_mut(&mut all_sel);
+                                    for d in &deltas {
+                                        sel_mut.append_docs(&d.upserted_docs, true);
+                                    }
+                                    st.all_selection = Some(all_sel);
+                                }
+                                return Ok(snap_arc);
+                            }
+                        }
+                    }
+                }
+
+                if st.current != current {
+                    st.current = current.clone();
+                    st.clear_fts_postings_indexes();
+                    st.snapshot_rev = 0;
+                    st.snapshot_hash.clear();
+                    st.snapshot = None;
+                    st.clear_selections();
                 }
                 st.snapshot_loading = true;
                 load_guard = Some(SnapshotLoadGuard {
@@ -1881,23 +3758,19 @@ impl Store {
             }
         }
 
-        let has_cache = cache_opt.is_some();
-        let raw_records = {
+        let out_arc: Arc<Vec<QueryDoc>> = if rev == head_rev && hash == current {
+            let lc = self.index_state.live_corpus.lock();
+            if lc.initialized && lc.rev == rev && lc.hash == hash {
+                Arc::new(lc.collect_docs_vec())
+            } else {
+                drop(lc);
+                let conn = self.read_conn()?;
+                Arc::new(self.query_records_docs_at(&conn, rev)?)
+            }
+        } else {
             let conn = self.read_conn()?;
-            self.query_records_at(&conn, rev)?
+            Arc::new(self.query_records_docs_at(&conn, rev)?)
         };
-        let out: Vec<QueryDoc> = raw_records
-            .into_iter()
-            .map(|rec| {
-                let search_lower = if has_cache {
-                    Some(lower_text(&rec.search_text))
-                } else {
-                    None
-                };
-                QueryDoc { rec, search_lower }
-            })
-            .collect();
-        let out_arc = Arc::new(out);
 
         if let Some(ref c) = cache_opt {
             let prepared = if out_arc.len() <= 500_000 {
@@ -1913,8 +3786,9 @@ impl Store {
             if let Some(prep) = prepared {
                 if st.current == current && st.lexical_build == lexical_build {
                     if st.snapshot_hash != hash {
-                        st.clear_selections();
+                        st.prepared = None;
                     }
+                    st.snapshot_rev = rev;
                     st.snapshot_hash = hash.to_string();
                     st.snapshot = Some(Arc::clone(&out_arc));
                     st.all_selection = Some(prep);
@@ -1949,17 +3823,15 @@ impl Store {
             }
             st.all_selection.clone()
         };
-        let v = match v_opt {
-            Some(v) => v,
-            None => self.keep_selection(
+        if v_opt.is_none() {
+            let _ = self.keep_selection(
                 &format!("{hash}\nall"),
                 &hash,
+                rev,
+                None,
                 Arc::new(QuerySelection::new((*all).clone())),
                 true,
-            ),
-        };
-        if v.ready {
-            v.prepare_recent();
+            );
         }
         Ok(())
     }
@@ -1968,6 +3840,8 @@ impl Store {
         &self,
         key: &str,
         hash: &str,
+        rev: i64,
+        scope_fk: Option<&str>,
         mut v: Arc<QuerySelection>,
         full: bool,
     ) -> Arc<QuerySelection> {
@@ -2012,11 +3886,18 @@ impl Store {
         }
         st.selections.insert(key.to_string(), Arc::clone(&v));
         st.selection_order.push(key.to_string());
+        if let Some(fk) = scope_fk {
+            if rev == st.snapshot_rev {
+                st.latest_selection_by_scope
+                    .insert(fk.to_string(), (rev, key.to_string()));
+            }
+        }
         v
     }
 
     fn select_records(
         &self,
+        rev: i64,
         all: &[QueryDoc],
         hash: &str,
         req: &QueryRequest,
@@ -2033,9 +3914,68 @@ impl Store {
             )));
         }
         let key = search_key(hash, req, derived_gen);
+        let scope_fk = scope_filter_key(req, derived_gen);
         if let Some(c) = self.cache() {
-            if let Some(v) = c.mu.lock().selections.get(&key).cloned() {
-                return v;
+            let mut prev_sel_opt: Option<(i64, Arc<QuerySelection>)> = None;
+            {
+                let mut st = c.mu.lock();
+                if let Some(v) = st.selections.get(&key).cloned() {
+                    return v;
+                }
+                if st.snapshot_hash == hash && st.snapshot_rev == rev {
+                    if let Some((prev_rev, prev_key)) =
+                        st.latest_selection_by_scope.get(&scope_fk).cloned()
+                    {
+                        if prev_rev < rev {
+                            if let Some(prev_sel) = st.selections.remove(&prev_key) {
+                                let is_all = st
+                                    .all_selection
+                                    .as_ref()
+                                    .is_some_and(|a| Arc::ptr_eq(&prev_sel, a));
+                                if !is_all {
+                                    st.selection_docs =
+                                        st.selection_docs.saturating_sub(prev_sel.docs.len());
+                                }
+                                st.selection_order.retain(|k| k != &prev_key);
+                                st.latest_selection_by_scope.remove(&scope_fk);
+                                prev_sel_opt = Some((prev_rev, prev_sel));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((prev_rev, mut prev_sel)) = prev_sel_opt {
+                if let Some(deltas) = self.live_corpus_deltas_between(prev_rev, rev, hash) {
+                    if deltas.iter().all(|d| d.removed_ids.is_empty()) {
+                        let mut delta_docs = Vec::new();
+                        for d in &deltas {
+                            delta_docs.extend(candidates(&d.upserted_docs, req, None, "", true));
+                        }
+                        let full = prev_sel.docs.len() + delta_docs.len() == all.len();
+                        if full {
+                            let all_sel = {
+                                let st = c.mu.lock();
+                                if st.snapshot_hash == hash {
+                                    st.all_selection.clone()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(v) = all_sel {
+                                return self.keep_selection(&key, hash, rev, Some(&scope_fk), v, true);
+                            }
+                        }
+                        Arc::make_mut(&mut prev_sel).append_docs(&delta_docs, false);
+                        return self.keep_selection(
+                            &key,
+                            hash,
+                            rev,
+                            Some(&scope_fk),
+                            prev_sel,
+                            full,
+                        );
+                    }
+                }
             }
         }
         let docs = candidates(all, req, resolved_scope, "", true);
@@ -2051,11 +3991,18 @@ impl Store {
                     }
                 };
                 if let Some(v) = all_sel {
-                    return self.keep_selection(&key, hash, v, true);
+                    return self.keep_selection(&key, hash, rev, Some(&scope_fk), v, true);
                 }
             }
         }
-        self.keep_selection(&key, hash, Arc::new(QuerySelection::new(docs)), full)
+        self.keep_selection(
+            &key,
+            hash,
+            rev,
+            Some(&scope_fk),
+            Arc::new(QuerySelection::new(docs)),
+            full,
+        )
     }
 
     pub(crate) fn selection_df(
@@ -2120,7 +4067,7 @@ impl Store {
     ) -> StoreResult<()> {
         let versions: Vec<i64> = if !match_expr.is_empty() && v.docs.len() > 2048 {
             let conn = self.read_conn()?;
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT rowid FROM lexical_fts WHERE lexical_fts MATCH ?1 AND rowid>=?2 AND rowid<=?3",
             )?;
             let mut rows = stmt.query(params![match_expr, v.first, v.last])?;
@@ -2147,7 +4094,7 @@ impl Store {
             return Ok(());
         }
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT d.version_id, d.tokens FROM json_each(?1) AS wanted JOIN lexical_documents AS d ON d.version_id=wanted.value",
         )?;
         for part in versions.chunks(2048) {
@@ -2243,7 +4190,8 @@ impl Store {
     fn derived_generation(&self) -> StoreResult<String> {
         let conn = self.read_conn()?;
         let val: Option<String> = conn
-            .query_row("SELECT value FROM meta WHERE key='derived'", [], |r| r.get(0))
+            .prepare_cached("SELECT value FROM meta WHERE key='derived'")?
+            .query_row([], |r| r.get(0))
             .optional()?;
         Ok(val.unwrap_or_default())
     }
@@ -2253,7 +4201,7 @@ impl Store {
         wanted: &HashSet<String>,
     ) -> StoreResult<(String, HashMap<String, Vec<DerivedMetadata>>)> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT NULL, NULL, NULL, value FROM meta WHERE key='derived'
              UNION ALL
              SELECT source, id, version, meta FROM derived_metadata ORDER BY 1, 2",
@@ -2291,17 +4239,22 @@ impl Store {
         rev: i64,
         docs: &[QueryDoc],
         generation: &str,
-    ) -> StoreResult<(HashMap<String, IndexMetadata>, String)> {
+    ) -> StoreResult<(HashMap<String, IndexMetadata>, String, bool)> {
         let mut wanted: HashSet<String> = HashSet::with_capacity(docs.len());
         let mut want_archived = false;
+        let mut all_preextracted = true;
         for r in docs {
             wanted.insert(r.id.clone());
             if r.state != "active" {
                 want_archived = true;
             }
+            if !r.has_preextracted_meta() {
+                all_preextracted = false;
+            }
         }
 
         let mut out: HashMap<String, IndexMetadata> = HashMap::with_capacity(docs.len());
+        let mut has_doc_links = false;
         if !docs.is_empty() {
             #[derive(Clone)]
             struct DocChunkRef {
@@ -2316,9 +4269,31 @@ impl Store {
 
             let mut chunks_by_doc: HashMap<DocKey, Vec<DocChunkRef>> = HashMap::new();
             let mut title_by_doc: HashMap<DocKey, String> = HashMap::new();
-            let mut has_doc_links = false;
 
-            {
+            if all_preextracted {
+                for r in docs {
+                    if let Some(meta_ref) = r.base_index_meta() {
+                        let meta = meta_ref.clone();
+                        if !meta.supersedes_docs.is_empty() || !meta.wiki_refs.is_empty() {
+                            has_doc_links = true;
+                        }
+                        if !meta.source_id.is_empty() && !meta.source_document_id.is_empty() {
+                            let dk = DocKey {
+                                source_id: meta.source_id.clone(),
+                                doc_id: meta.source_document_id.clone(),
+                            };
+                            chunks_by_doc.entry(dk.clone()).or_default().push(DocChunkRef {
+                                id: r.id.clone(),
+                                version: meta.version,
+                            });
+                            if !meta.title.is_empty() && !title_by_doc.contains_key(&dk) {
+                                title_by_doc.insert(dk, meta.title.clone());
+                            }
+                        }
+                        out.insert(r.id.clone(), meta);
+                    }
+                }
+            } else {
                 let conn = self.read_conn()?;
                 let mut sql = String::from(
                     "SELECT id, record_json FROM record_versions WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1)",
@@ -2327,7 +4302,7 @@ impl Store {
                     sql.push_str(" AND state='active'");
                 }
                 sql.push_str(" ORDER BY seq");
-                let mut stmt = conn.prepare(&sql)?;
+                let mut stmt = conn.prepare_cached(&sql)?;
                 let mut rows = stmt.query(params![rev])?;
                 while let Some(row) = rows.next()? {
                     let id: String = row.get(0)?;
@@ -2530,7 +4505,7 @@ impl Store {
         }
 
         if generation.is_empty() {
-            return Ok((out, String::new()));
+            return Ok((out, String::new(), has_doc_links));
         }
         let (actual_gen, overlay) = self.derived_rows(&wanted)?;
         for (id, list) in overlay {
@@ -2542,7 +4517,7 @@ impl Store {
                 }
             }
         }
-        Ok((out, actual_gen))
+        Ok((out, actual_gen, has_doc_links))
     }
 
     fn build_derived(
@@ -2561,7 +4536,8 @@ impl Store {
         }
         let docs = candidates(all, &filter_req, resolved_scope, "", true);
 
-        let (mut metadata, generation) = self.load_index_metadata(rev, &docs, derived_gen)?;
+        let (mut metadata, generation, has_doc_links) =
+            self.load_index_metadata(rev, &docs, derived_gen)?;
         let (since, until) = if policy.temporal {
             time_bounds(&req.input)?
         } else {
@@ -2571,23 +4547,25 @@ impl Store {
         let mut index = DerivedIndex {
             generation,
             docs: Vec::with_capacity(docs.len()),
+            alive: Vec::with_capacity(docs.len()),
+            active_count: 0,
+            tombstones: 0,
+            id_to_slot: HashMap::with_capacity(docs.len()),
+            version_to_slot: HashMap::with_capacity(docs.len()),
             meta: HashMap::with_capacity(docs.len()),
             entities: HashMap::with_capacity((docs.len() * 2 + 8).min(4096)),
+            entity_counts: HashMap::with_capacity((docs.len() * 2 + 8).min(4096)),
+            slot_entities: Vec::with_capacity(docs.len()),
             known: HashMap::with_capacity((docs.len() * 2 + 8).min(4096)),
             words: HashMap::with_capacity((docs.len() * 8 + 8).min(8192)),
-            links: HashMap::with_capacity(docs.len()),
+            links: HashMap::new(),
             replacements: HashMap::new(),
             recent: Vec::new(),
-            named: if policy.traversal {
-                HashMap::with_capacity(docs.len())
-            } else {
-                HashMap::new()
-            },
+            time_set: BTreeSet::new(),
+            named_lower: Vec::with_capacity(docs.len()),
+            link_source_slots: Vec::new(),
+            has_doc_links,
         };
-
-        let need_entities = policy.entities || policy.traversal;
-        let need_words = policy.lexical || policy.traversal;
-        let mut tok_set: HashSet<String> = HashSet::with_capacity(if need_words { 64 } else { 0 });
 
         for r in docs {
             let meta = metadata.remove(&r.id).unwrap_or_default();
@@ -2604,55 +4582,14 @@ impl Store {
                     }
                 }
             }
-            if need_entities {
-                let mut entities = if meta.entities.is_empty() && meta.aliases.is_empty() {
-                    extract_entities(&r.search_text)
-                } else {
-                    let provided = merge_entities(&meta.entities, &meta.aliases);
-                    resolve_entities(&r.search_text, &provided, EntityMode::Merge)
-                };
-                if !meta.derived_entities.is_empty() || !meta.derived_aliases.is_empty() {
-                    let mut combined = meta.derived_entities.clone();
-                    combined.extend(meta.derived_aliases.iter().cloned());
-                    entities = merge_entities(&entities, &combined);
-                }
-                let take = entities.len().min(64);
-                for entity in entities.into_iter().take(take) {
-                    if entity.len() <= 200 {
-                        index
-                            .entities
-                            .entry(entity.clone())
-                            .or_default()
-                            .push(r.id.clone());
-                        index.known.insert(entity.clone(), true);
-                        if policy.traversal {
-                            index.named.entry(r.id.clone()).or_default().push(entity);
-                        }
-                    }
-                }
-            }
-            if need_words {
-                tok_set.clear();
-                add_tokens(&mut tok_set, &r.search_text);
-                for word in &tok_set {
-                    index
-                        .words
-                        .entry(word.clone())
-                        .or_default()
-                        .push(r.id.clone());
-                }
-            }
-            index
-                .meta
-                .insert(r.id.clone(), IndexDocument { meta, at });
-            index.docs.push(r);
+            index.insert_one_doc(r, meta, at, policy);
         }
 
         if policy.relations || policy.supersedes || policy.traversal {
             index.build_links();
         }
         if policy.recency {
-            index.recent = index.newest(RECALL_ANCHORS);
+            index.refresh_recent_from_time_set(RECALL_ANCHORS);
         }
         Ok(Arc::new(index))
     }
@@ -2665,14 +4602,16 @@ impl Store {
         req: &QueryRequest,
         resolved_scope: Option<&ResolvedScope>,
         derived_gen: &str,
-    ) -> StoreResult<Arc<DerivedIndex>> {
+    ) -> StoreResult<(Arc<DerivedIndex>, Option<Vec<QueryDoc>>)> {
         if resolved_scope.is_some_and(|rs| rs.has_restrictions) {
-            return self.build_derived(rev, all, req, resolved_scope, derived_gen);
+            return Ok((
+                self.build_derived(rev, all, req, resolved_scope, derived_gen)?,
+                None,
+            ));
         }
-        let Some(c) = self.cache() else {
-            return self.build_derived(rev, all, req, resolved_scope, derived_gen);
-        };
+        let c = self.effective_lexical_and_derived_cache();
         let key = search_key(hash, req, derived_gen);
+        let scope_fk = scope_filter_key(req, derived_gen);
 
         struct DerivedLoadGuard<'a> {
             cache: &'a QueryCache,
@@ -2688,14 +4627,25 @@ impl Store {
             }
         }
 
+        let mut prev_candidate: Option<(i64, String, Arc<DerivedIndex>)> = None;
         let mut guard = loop {
             let mut st = c.mu.lock();
             if let Some(existing) = st.derived.get(&key) {
-                return Ok(Arc::clone(existing));
+                return Ok((Arc::clone(existing), None));
             }
             if st.derived_loading {
                 c.cv.wait(&mut st);
                 continue;
+            }
+            if let Some((prev_rev, prev_key)) = st.latest_derived_by_scope.get(&scope_fk).cloned() {
+                if prev_rev < rev {
+                    if let Some(prev_di) = st.derived.remove(&prev_key) {
+                        st.derived_docs = st.derived_docs.saturating_sub(prev_di.docs.len());
+                        st.derived_order.retain(|k| k != &prev_key);
+                        st.latest_derived_by_scope.remove(&scope_fk);
+                        prev_candidate = Some((prev_rev, prev_key, prev_di));
+                    }
+                }
             }
             st.derived_loading = true;
             break DerivedLoadGuard {
@@ -2704,18 +4654,39 @@ impl Store {
             };
         };
 
-        let index = self.build_derived(rev, all, req, resolved_scope, derived_gen)?;
+        let mut pure_append_added: Option<Vec<QueryDoc>> = None;
+        let mut advanced_opt: Option<Arc<DerivedIndex>> = None;
+
+        if let Some((prev_rev, _prev_key, mut prev_arc)) = prev_candidate {
+            if let Some(deltas) = self.live_corpus_deltas_between(prev_rev, rev, hash) {
+                let di_mut = Arc::make_mut(&mut prev_arc);
+                if let Some((pure_append, added_docs)) =
+                    di_mut.advance_with_deltas(&deltas, req, derived_gen)?
+                {
+                    if pure_append {
+                        pure_append_added = Some(added_docs);
+                    }
+                    advanced_opt = Some(prev_arc);
+                }
+            }
+        }
+
+        let index = match advanced_opt {
+            Some(di) => di,
+            None => self.build_derived(rev, all, req, resolved_scope, derived_gen)?,
+        };
         if index.docs.len() > 200_000 {
-            return Ok(index);
+            return Ok((index, pure_append_added));
         }
         let pub_key = search_key(hash, req, &index.generation);
+        let pub_fk = scope_filter_key(req, &index.generation);
         let mut st = c.mu.lock();
         st.derived_loading = false;
         guard.active = false;
         c.cv.notify_all();
 
         if let Some(existing) = st.derived.get(&pub_key) {
-            return Ok(Arc::clone(existing));
+            return Ok((Arc::clone(existing), None));
         }
         while st.derived_order.len() >= 4 || st.derived_docs + index.docs.len() > 200_000 {
             if st.derived_order.is_empty() {
@@ -2728,8 +4699,9 @@ impl Store {
         }
         st.derived_docs += index.docs.len();
         st.derived.insert(pub_key.clone(), Arc::clone(&index));
-        st.derived_order.push(pub_key);
-        Ok(index)
+        st.derived_order.push(pub_key.clone());
+        st.latest_derived_by_scope.insert(pub_fk, (rev, pub_key));
+        Ok((index, pure_append_added))
     }
 
     fn indexed_selection(
@@ -2743,21 +4715,63 @@ impl Store {
             resolve_revision(&conn, &req.revision)?
         };
         let all = self.load_query_records(rev, &hash)?;
-        let index = self.derived_cached(rev, &hash, &all, req, resolved_scope, derived_gen)?;
+        let (index, pure_append_added) =
+            self.derived_cached(rev, &hash, &all, req, resolved_scope, derived_gen)?;
         if resolved_scope.is_some_and(|rs| rs.has_restrictions) {
-            let sel = Arc::new(QuerySelection::new(index.docs.clone()));
+            let sel = Arc::new(QuerySelection::new(index.active_docs()));
             return Ok((hash, index, sel));
         }
         let key = search_key(&hash, req, &index.generation);
+        let scope_fk = scope_filter_key(req, &index.generation);
         if let Some(c) = self.cache() {
-            if let Some(sel) = c.mu.lock().selections.get(&key).cloned() {
-                return Ok((hash, index, sel));
+            let mut prev_sel_opt: Option<Arc<QuerySelection>> = None;
+            {
+                let mut st = c.mu.lock();
+                if let Some(sel) = st.selections.get(&key).cloned() {
+                    return Ok((hash, index, sel));
+                }
+                if pure_append_added.is_some() && st.snapshot_hash == hash && st.snapshot_rev == rev {
+                    if let Some((_, prev_key)) = st.latest_selection_by_scope.get(&scope_fk).cloned()
+                    {
+                        if let Some(prev_sel) = st.selections.remove(&prev_key) {
+                            let is_all = st
+                                .all_selection
+                                .as_ref()
+                                .is_some_and(|a| Arc::ptr_eq(&prev_sel, a));
+                            if !is_all {
+                                st.selection_docs =
+                                    st.selection_docs.saturating_sub(prev_sel.docs.len());
+                            }
+                            st.selection_order.retain(|k| k != &prev_key);
+                            st.latest_selection_by_scope.remove(&scope_fk);
+                            if !is_all {
+                                prev_sel_opt = Some(prev_sel);
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(mut prev_sel), Some(ref added)) = (prev_sel_opt, &pure_append_added) {
+                Arc::make_mut(&mut prev_sel).append_docs(added, false);
+                if prev_sel.docs.len() == index.active_count {
+                    let sel = self.keep_selection(
+                        &key,
+                        &hash,
+                        rev,
+                        Some(&scope_fk),
+                        prev_sel,
+                        false,
+                    );
+                    return Ok((hash, index, sel));
+                }
             }
         }
         let sel = self.keep_selection(
             &key,
             &hash,
-            Arc::new(QuerySelection::new(index.docs.clone())),
+            rev,
+            Some(&scope_fk),
+            Arc::new(QuerySelection::new(index.active_docs())),
             false,
         );
         Ok((hash, index, sel))
@@ -2794,7 +4808,7 @@ impl Store {
             policy: policy.identity(),
             revision: hash,
             routes: BTreeMap::from([("base".to_string(), result.ids.len())]),
-            indexed: index.docs.len(),
+            indexed: index.active_count,
             truncated: false,
         };
 
@@ -2834,37 +4848,72 @@ impl Store {
         }
 
         if policy.lexical {
-            record_route(
-                "lexical",
-                index.word_rank(query_str),
-                has_restrictions,
-                &selection,
-                limit,
-                &mut info,
-                &mut lists,
-            );
+            if has_restrictions {
+                record_route(
+                    "lexical",
+                    index.word_rank(query_str),
+                    true,
+                    &selection,
+                    limit,
+                    &mut info,
+                    &mut lists,
+                );
+            } else {
+                let (top_ids, total_len) = index.word_rank_limited(query_str, limit);
+                info.routes.insert("lexical".to_string(), total_len);
+                if total_len > limit {
+                    info.truncated = true;
+                }
+                if !top_ids.is_empty() {
+                    lists.push(top_ids);
+                }
+            }
         }
         if policy.entities {
-            record_route(
-                "entities",
-                index.entity_rank(query_str, req.input.get("entities")),
-                has_restrictions,
-                &selection,
-                limit,
-                &mut info,
-                &mut lists,
-            );
+            if has_restrictions {
+                record_route(
+                    "entities",
+                    index.entity_rank(query_str, req.input.get("entities")),
+                    true,
+                    &selection,
+                    limit,
+                    &mut info,
+                    &mut lists,
+                );
+            } else {
+                let (top_ids, total_len) =
+                    index.entity_rank_limited(query_str, req.input.get("entities"), limit);
+                info.routes.insert("entities".to_string(), total_len);
+                if total_len > limit {
+                    info.truncated = true;
+                }
+                if !top_ids.is_empty() {
+                    lists.push(top_ids);
+                }
+            }
         }
         if policy.recency {
-            record_route(
-                "recency",
-                index.recent.clone(),
-                has_restrictions,
-                &selection,
-                limit,
-                &mut info,
-                &mut lists,
-            );
+            if has_restrictions {
+                record_route(
+                    "recency",
+                    index.recent.clone(),
+                    true,
+                    &selection,
+                    limit,
+                    &mut info,
+                    &mut lists,
+                );
+            } else {
+                let total_len = index.recent.len();
+                info.routes.insert("recency".to_string(), total_len);
+                if total_len > limit {
+                    info.truncated = true;
+                }
+                if total_len > 0 {
+                    let take = limit.min(total_len);
+                    lists.push(index.recent[..take].to_vec());
+                }
+            }
         }
 
         let fused = fuse_ranked(&lists);
@@ -2968,6 +5017,205 @@ impl Store {
         Ok(result)
     }
 
+    fn try_cold_direct_bm25_query(
+        &self,
+        conn: &Connection,
+        rev: i64,
+        req: &QueryRequest,
+    ) -> StoreResult<Option<QueryResult>> {
+        if !self.fts
+            || req.candidate_limit == 0
+            || req.candidate_limit == crate::types::NEG_USIZE_SENTINEL
+            || string_value(req.input.get("match")) != "bm25"
+        {
+            return Ok(None);
+        }
+        if self.index_state.live_corpus.lock().initialized {
+            return Ok(None);
+        }
+        if self
+            .cache()
+            .is_some_and(|c| c.mu.lock().snapshot.is_some())
+        {
+            return Ok(None);
+        }
+        if true_value(req.input.get("archived"))
+            || true_value(req.input.get("expand"))
+            || req.input.contains_key("cursor")
+            || req.input.contains_key("id")
+            || req.input.contains_key("ids")
+            || req.input.contains_key("kind")
+            || req.input.contains_key("date")
+            || req.input.contains_key("status")
+            || req.input.contains_key("since")
+            || req.input.contains_key("until")
+        {
+            return Ok(None);
+        }
+        let term = lower_text(string_value(req.input.get("query")));
+        if term.is_empty() {
+            return Ok(None);
+        }
+
+        let max_lex_ver: i64 = conn
+            .prepare_cached("SELECT COALESCE(MAX(version_id), 0) FROM lexical_documents")?
+            .query_row([], |r| r.get(0))?;
+        if max_lex_ver <= 0 || (max_lex_ver as u64) > (u32::MAX as u64) {
+            return Ok(None);
+        }
+        let has_unindexed_tail: i64 = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM record_versions WHERE rowid > ?1 AND rev_from <= ?2 AND (rev_to IS NULL OR rev_to > ?2))",
+            )?
+            .query_row(params![max_lex_ver, rev], |r| r.get(0))?;
+        if has_unindexed_tail != 0 {
+            return Ok(None);
+        }
+        let has_bad_tok: i64 = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM lexical_documents WHERE token_count < 0 OR token_count > 4294967295)",
+            )?
+            .query_row([], |r| r.get(0))?;
+        if has_bad_tok != 0 {
+            return Ok(None);
+        }
+        if max_lex_ver <= 256 {
+            let has_gap: i64 = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM record_versions r LEFT JOIN lexical_documents l ON l.version_id = r.rowid WHERE r.rev_from <= ?1 AND (r.rev_to IS NULL OR r.rev_to > ?1) AND l.version_id IS NULL)",
+                )?
+                .query_row(params![rev], |r| r.get(0))?;
+            if has_gap != 0 {
+                return Ok(None);
+            }
+        }
+
+        let mut terms = Vec::new();
+        let mut seen = HashSet::new();
+        for token in crate::lexical::tokens(&term) {
+            if token.len() > 32768 {
+                return Ok(None);
+            }
+            if seen.insert(token.clone()) {
+                terms.push(format!("\"{}\"", token.replace('"', "\"\"")));
+            }
+        }
+        if terms.is_empty() {
+            return Ok(Some(QueryResult {
+                ids: Vec::new(),
+                expansion: None,
+                index: None,
+            }));
+        }
+
+        let match_expr = terms.join(" OR ");
+        let limit = req.candidate_limit;
+        let need_source: i64 = if req.scope.source_ids.is_empty() { 0 } else { 1 };
+        let source_set: Option<HashSet<&str>> = if req.scope.source_ids.len() > 4 {
+            Some(req.scope.source_ids.iter().map(|s| s.as_str()).collect())
+        } else {
+            None
+        };
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT r.id, r.rev_from, r.rev_to, r.state, r.scope, r.workspace_id, r.session_id,
+                    CASE WHEN ?3 = 1 AND r.state = 'active' AND json_type(r.record_json, '$.data.sourceId') = 'text'
+                         THEN json_extract(r.record_json, '$.data.sourceId')
+                         ELSE '' END
+             FROM (
+                 SELECT rowid AS ver_id
+                 FROM lexical_fts
+                 WHERE lexical_fts MATCH ?1
+                 ORDER BY bm25(lexical_fts), rowid
+                 LIMIT ?2
+             ) f
+             LEFT JOIN record_versions r ON r.rowid = f.ver_id",
+        )?;
+
+        let mut sql_limit = limit.saturating_add(64).max(limit.saturating_mul(2));
+        loop {
+            let mut rows = stmt.query(params![&match_expr, sql_limit as i64, need_source])?;
+            let mut ids = Vec::with_capacity(limit);
+            let mut fetched = 0usize;
+            while let Some(row) = rows.next()? {
+                fetched += 1;
+                let Some(id): Option<String> = row.get(0)? else {
+                    continue;
+                };
+                let rev_from: i64 = row.get(1)?;
+                let rev_to: Option<i64> = row.get(2)?;
+                let state: String = row.get(3)?;
+                if state != "active" || rev_from > rev || rev_to.is_some_and(|rt| rt <= rev) {
+                    continue;
+                }
+                let r_scope: String = row.get(4)?;
+                let r_ws: Option<String> = row.get(5)?;
+                let r_sess: Option<String> = row.get(6)?;
+                let sid: String = row.get(7)?;
+
+                let vis = if !req.scope.source_ids.is_empty() {
+                    let sid_ok = if let Some(ref set) = source_set {
+                        set.contains(sid.as_str())
+                    } else {
+                        req.scope.source_ids.iter().any(|s| s == &sid)
+                    };
+                    if !sid_ok {
+                        false
+                    } else if r_scope == "project" {
+                        req.scope
+                            .workspace_id
+                            .as_deref()
+                            .is_some_and(|ws| !ws.is_empty() && r_ws.as_deref() == Some(ws))
+                    } else if r_scope == "session" {
+                        req.scope.session_id.as_deref().is_some_and(|sess| {
+                            !sess.is_empty()
+                                && r_sess.as_deref() == Some(sess)
+                                && r_ws == req.scope.workspace_id
+                        })
+                    } else {
+                        true
+                    }
+                } else if r_scope == "project" {
+                    req.scope
+                        .workspace_id
+                        .as_deref()
+                        .is_some_and(|ws| !ws.is_empty() && r_ws.as_deref() == Some(ws))
+                } else if r_scope == "session" {
+                    req.scope.session_id.as_deref().is_some_and(|sess| {
+                        !sess.is_empty()
+                            && r_sess.as_deref() == Some(sess)
+                            && r_ws == req.scope.workspace_id
+                    })
+                } else {
+                    true
+                };
+
+                if vis {
+                    ids.push(id);
+                    if ids.len() == limit {
+                        return Ok(Some(QueryResult {
+                            ids,
+                            expansion: None,
+                            index: None,
+                        }));
+                    }
+                }
+            }
+            if fetched < sql_limit {
+                return Ok(Some(QueryResult {
+                    ids,
+                    expansion: None,
+                    index: None,
+                }));
+            }
+            if sql_limit >= 65_536 {
+                break;
+            }
+            sql_limit = sql_limit.saturating_mul(8);
+        }
+        Ok(None)
+    }
+
     pub fn query(&self, mut req: QueryRequest) -> StoreResult<QueryResult> {
         if let Some(ref policy) = req.index {
             policy.validate()?;
@@ -2987,10 +5235,16 @@ impl Store {
         }
         let (rev, hash) = {
             let conn = self.read_conn()?;
-            resolve_revision(&conn, &req.revision)?
+            let pair = resolve_revision(&conn, &req.revision)?;
+            if resolved_opt.is_none() {
+                if let Some(fast_res) = self.try_cold_direct_bm25_query(&conn, pair.0, &req)? {
+                    return Ok(fast_res);
+                }
+            }
+            pair
         };
         let all = self.load_query_records(rev, &hash)?;
-        let selection = self.select_records(&all, &hash, &req, resolved_opt.as_ref(), "");
+        let selection = self.select_records(rev, &all, &hash, &req, resolved_opt.as_ref(), "");
         let (result, _) =
             self.rank_selection_cosines(&hash, &req, &selection, "", false)?;
         Ok(result)
@@ -3021,7 +5275,7 @@ impl Store {
             index: Some(policy),
             candidate_limit: 0,
         };
-        let index = self.derived_cached(rev, &hash, &all, &req, None, &generation)?;
+        let (index, _) = self.derived_cached(rev, &hash, &all, &req, None, &generation)?;
         let mut out: HashMap<String, Vec<Link>> = HashMap::with_capacity(ids.len());
         for id in ids {
             if out.contains_key(id) {
@@ -3075,24 +5329,24 @@ impl Store {
             if out.contains_key(id) {
                 continue;
             }
-            let Some(session) = index.key.get(id) else {
+            let Some((session, at)) = index.lookup_doc(id) else {
                 continue;
             };
-            let Some(list) = index.sessions.get(session) else {
+            let list_len = index.session_len(session);
+            if list_len == 0 {
                 continue;
-            };
-            let at = index.position[id];
-            let mut near = Vec::with_capacity((window * 2).min(list.len()));
+            }
+            let mut near = Vec::with_capacity((window * 2).min(list_len));
             for distance in 1..=window {
                 if at >= distance {
                     near.push(Nearby {
-                        id: list[at - distance].clone(),
+                        id: index.session_at(session, at - distance).to_string(),
                         offset: -(distance as i32),
                     });
                 }
-                if at + distance < list.len() {
+                if at + distance < list_len {
                     near.push(Nearby {
-                        id: list[at + distance].clone(),
+                        id: index.session_at(session, at + distance).to_string(),
                         offset: distance as i32,
                     });
                 }
@@ -3113,6 +5367,26 @@ impl Store {
         self.index_state
             .session_builds
             .fetch_add(1, AtomicOrdering::Relaxed);
+
+        let scope_only_key = build_session_only_scope_key(scope);
+        if let Some((prev_rev, prev_sessions)) =
+            self.index_state.session_cache.latest_for_scope(&scope_only_key)
+        {
+            if prev_rev < rev {
+                if let Some(deltas) = self.live_corpus_deltas_between(prev_rev, rev, hash) {
+                    if let Some(advanced) = prev_sessions.try_append_deltas(&deltas, scope) {
+                        let arc_adv = Arc::new(advanced);
+                        self.index_state.session_cache.record_latest_for_scope(
+                            scope_only_key,
+                            rev,
+                            Arc::clone(&arc_adv),
+                        );
+                        return Ok(arc_adv);
+                    }
+                }
+            }
+        }
+
         let all = self.load_query_records(rev, hash)?;
         let source_set: Option<HashSet<&str>> = if scope.source_ids.len() > 4 {
             Some(scope.source_ids.iter().map(|s| s.as_str()).collect())
@@ -3120,7 +5394,8 @@ impl Store {
             None
         };
         let mut eligible: Vec<&QueryDoc> = Vec::with_capacity(all.len());
-        let mut wanted: HashSet<&str> = HashSet::with_capacity(all.len());
+        let mut wanted: HashSet<&str> = HashSet::new();
+        let mut all_preextracted = true;
         for r in all.iter() {
             if r.state != "active"
                 || matches!(
@@ -3131,59 +5406,103 @@ impl Store {
             {
                 continue;
             }
+            if !r.has_preextracted_meta() {
+                all_preextracted = false;
+            }
             eligible.push(r);
-            wanted.insert(r.id.as_str());
         }
 
-        let mut index = Sessions {
+        let mut base = SessionsBase {
             key: HashMap::with_capacity(eligible.len()),
             sessions: HashMap::new(),
             position: HashMap::with_capacity(eligible.len()),
         };
         if eligible.is_empty() {
-            return Ok(Arc::new(index));
+            let arc_empty = Arc::new(Sessions {
+                base: Arc::new(base),
+                delta_docs: HashMap::new(),
+                delta_tails: HashMap::new(),
+            });
+            if self.index_state.live_corpus.lock().rev == rev {
+                self.index_state.session_cache.record_latest_for_scope(
+                    scope_only_key,
+                    rev,
+                    Arc::clone(&arc_empty),
+                );
+            }
+            return Ok(arc_empty);
         }
 
-        let mut written: HashMap<String, (String, String, String)> =
-            HashMap::with_capacity(eligible.len());
-        {
-            let conn = self.read_conn()?;
-            let mut stmt = conn.prepare(
-                "SELECT id,
-                        CASE json_type(record_json,'$.data.session') WHEN 'text' THEN json_extract(record_json,'$.data.session') ELSE '' END,
-                        CASE json_type(record_json,'$.data.documentID') WHEN 'text' THEN json_extract(record_json,'$.data.documentID') ELSE '' END,
-                        CASE json_type(record_json,'$.data.eventAt') WHEN 'text' THEN json_extract(record_json,'$.data.eventAt') ELSE '' END
-                 FROM record_versions
-                 WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1)
-                   AND state='active'
-                   AND kind NOT IN ('memory-document','memory-index','memory-source')",
-            )?;
-            let mut rows = stmt.query(params![rev])?;
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let sess: String = row.get(1)?;
-                let doc: String = row.get(2)?;
-                let ev: String = row.get(3)?;
-                if wanted.contains(id.as_str()) {
-                    written.insert(id, (sess, doc, ev));
+        if all_preextracted {
+            for r in eligible {
+                if let Some(session_key_str) = r.session_key() {
+                    let sk = session_key_str.to_string();
+                    let list = base.sessions.entry(sk.clone()).or_default();
+                    let pos = list.len();
+                    list.push(r.id.clone());
+                    base.position.insert(r.id.clone(), pos);
+                    base.key.insert(r.id.clone(), sk);
+                }
+            }
+        } else {
+            wanted.reserve(eligible.len());
+            for r in &eligible {
+                wanted.insert(r.id.as_str());
+            }
+            let mut written: HashMap<String, (String, String, String)> =
+                HashMap::with_capacity(eligible.len());
+            {
+                let conn = self.read_conn()?;
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id,
+                            CASE json_type(record_json,'$.data.session') WHEN 'text' THEN json_extract(record_json,'$.data.session') ELSE '' END,
+                            CASE json_type(record_json,'$.data.documentID') WHEN 'text' THEN json_extract(record_json,'$.data.documentID') ELSE '' END,
+                            CASE json_type(record_json,'$.data.eventAt') WHEN 'text' THEN json_extract(record_json,'$.data.eventAt') ELSE '' END
+                     FROM record_versions
+                     WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1)
+                       AND state='active'
+                       AND kind NOT IN ('memory-document','memory-index','memory-source')",
+                )?;
+                let mut rows = stmt.query(params![rev])?;
+                while let Some(row) = rows.next()? {
+                    let id: String = row.get(0)?;
+                    let sess: String = row.get(1)?;
+                    let doc: String = row.get(2)?;
+                    let ev: String = row.get(3)?;
+                    if wanted.contains(id.as_str()) {
+                        written.insert(id, (sess, doc, ev));
+                    }
+                }
+            }
+
+            for r in eligible {
+                let (sess, doc, ev) = written
+                    .get(&r.id)
+                    .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+                    .unwrap_or(("", "", ""));
+                if let Some(session_key) = session_of(r, sess, doc, ev) {
+                    let list = base.sessions.entry(session_key.clone()).or_default();
+                    let pos = list.len();
+                    list.push(r.id.clone());
+                    base.position.insert(r.id.clone(), pos);
+                    base.key.insert(r.id.clone(), session_key);
                 }
             }
         }
 
-        for r in eligible {
-            let (sess, doc, ev) = written
-                .get(&r.id)
-                .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
-                .unwrap_or(("", "", ""));
-            if let Some(session_key) = session_of(r, sess, doc, ev) {
-                let list = index.sessions.entry(session_key.clone()).or_default();
-                let pos = list.len();
-                list.push(r.id.clone());
-                index.position.insert(r.id.clone(), pos);
-                index.key.insert(r.id.clone(), session_key);
-            }
+        let built = Arc::new(Sessions {
+            base: Arc::new(base),
+            delta_docs: HashMap::new(),
+            delta_tails: HashMap::new(),
+        });
+        if self.index_state.live_corpus.lock().rev == rev {
+            self.index_state.session_cache.record_latest_for_scope(
+                scope_only_key,
+                rev,
+                Arc::clone(&built),
+            );
         }
-        Ok(Arc::new(index))
+        Ok(built)
     }
 }
 
@@ -3447,7 +5766,7 @@ mod tests {
             let _ = sc.get("k", || panic!("boom"));
         }));
         let ok_res = sc.get("k", || Ok(Arc::new(Sessions::default()))).expect("recovered");
-        assert!(ok_res.key.is_empty());
+        assert!(ok_res.base.key.is_empty());
 
         let _ = store.close();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3473,16 +5792,8 @@ mod tests {
             );
         }
         let di = DerivedIndex {
-            generation: String::new(),
-            docs: Vec::new(),
-            meta: HashMap::new(),
-            entities: HashMap::new(),
-            known: HashMap::new(),
-            words: HashMap::new(),
             links,
-            replacements: HashMap::new(),
-            recent: Vec::new(),
-            named: HashMap::new(),
+            ..Default::default()
         };
         let b1 = di.traverse(
             &[
@@ -3552,20 +5863,12 @@ mod tests {
 
         // 3. Causal topological order with cycle preservation:
         let di_causal = DerivedIndex {
-            generation: String::new(),
-            docs: Vec::new(),
-            meta: HashMap::new(),
-            entities: HashMap::new(),
-            known: HashMap::new(),
-            words: HashMap::new(),
             links: HashMap::from([
                 ("y".into(), vec![edge("x", "causal", 1.0), edge("z", "temporal", 1.0)]),
                 ("p".into(), vec![edge("q", "causal", 1.0)]),
                 ("q".into(), vec![edge("p", "causal", 1.0)]),
             ]),
-            replacements: HashMap::new(),
-            recent: Vec::new(),
-            named: HashMap::new(),
+            ..Default::default()
         };
         assert_eq!(
             di_causal.causal_order(vec!["x".into(), "z".into(), "y".into()]),
@@ -3663,13 +5966,12 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|d| QueryDoc {
-                rec: InternalRecord {
+            .map(|d| {
+                QueryDoc::new(InternalRecord {
                     id: d["id"].as_str().unwrap().to_string(),
                     search_text: d["text"].as_str().unwrap().to_string(),
                     ..Default::default()
-                },
-                search_lower: None,
+                })
             })
             .collect();
         let r_expected: Vec<String> = serde_json::from_value(round_val["expected"].clone()).unwrap();
@@ -4099,7 +6401,7 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..2 {
-            let idx = store
+            let (idx, _) = store
                 .derived_cached(rev, &hash, &all, &req, None, &stale)
                 .unwrap();
             assert_ne!(idx.generation, stale);

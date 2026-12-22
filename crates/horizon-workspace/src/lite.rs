@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,18 +11,21 @@ use horizon_llm::CallContext;
 use horizon_safety::mask;
 use horizon_store::{
     encode_request_digest, valid_source_id, validate_put_document, validate_source_spec,
-    GetRequest, OperationStatus, PutSourceDocumentRequest, Reference, Scope, SessionPosition,
-    Source, SourceDocument, SourceSpec, StoreError, SyncSourceRequest, SyncSourceResult,
-    WriteReceipt, WriteReceiptSpec, OP_STATE_SUCCEEDED, TARGET_LITE_ADD, TARGET_LITE_SEARCH,
+    ExtraSyncReceipt, GetRequest, InstantOperationRequest, OperationStatus,
+    PutSourceDocumentRequest, Reference, Scope, SessionPosition, Source, SourceDocument,
+    SourceSpec, StoreError, StoreResult, SyncSourceRequest, SyncSourceResult, WriteReceipt,
+    WriteReceiptSpec, OP_STATE_SUCCEEDED, TARGET_LITE_ADD, TARGET_LITE_SEARCH,
 };
 use horizon_view::{
     build_citation_summaries, verify_snapshot_deliverable, CitationSummary, ReadStats,
     ViewSearchSnapshot, ViewSpec, CURRENT_DELIVERY_POLICY_VERSION, PRESET_HORIZON_V1,
 };
 use parking_lot::Mutex;
+use rusqlite::{params, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 
 use crate::admin::reject_restricted_user_token;
 use crate::error::{
@@ -32,6 +35,7 @@ use crate::error::{
 use crate::intel_bridge::{Message, RetrieveError};
 use crate::items::SearchItem;
 use crate::metrics::{ROUTE_OTHER, ROUTE_SEARCH};
+use crate::middleware::new_request_id;
 use crate::operations::{
     canonical_request_digest, check_op_runner_healthy, read_strict_body, OpHooks, OpResultValue,
 };
@@ -43,6 +47,117 @@ use crate::tokens::random_bytes;
 use crate::v1_records::{to_v1_source, to_v1_source_records, ViewOwner};
 
 pub const DEFAULT_LITE_SOURCE_ID: &str = "lite-default";
+
+pub struct CoalescedLiteWriteFallback {
+    pub req: LiteAddRequest,
+    pub source_id: String,
+    pub op_id: String,
+    pub client_digest: String,
+    pub if_version: String,
+    pub docs: Vec<LiteAddDocSpec>,
+    pub normalized_docs: Vec<PutSourceDocumentRequest>,
+}
+
+pub struct CoalescedLiteWriteItem {
+    pub payload: CoalescedLiteWriteFallback,
+    pub tx: oneshot::Sender<Result<Response, Box<CoalescedLiteWriteFallback>>>,
+}
+
+#[derive(Default)]
+pub struct LiteWriteCoalescer {
+    pub leader_active: bool,
+    pub queue: VecDeque<CoalescedLiteWriteItem>,
+}
+
+pub struct LiteSearchFallbackArgs {
+    pub owner: ViewOwner,
+    pub query: String,
+    pub recent: Vec<Message>,
+    pub source_ids: Vec<String>,
+    pub source_ids_present: bool,
+    pub top_k: usize,
+    pub max_chars: usize,
+    pub op_id: String,
+    pub client_digest: String,
+}
+
+pub struct PreparedLiteSearchCommit {
+    pub op_id: String,
+    pub target_id: String,
+    pub encoded_digest: String,
+    pub built_spec: ViewSpec,
+    pub snap_val: ViewSearchSnapshot,
+    pub rendered_content: String,
+    pub trimmed_items: Vec<SearchItem>,
+    pub trimmed_sources: BTreeMap<String, Vec<Reference>>,
+    pub summaries: HashMap<String, Vec<CitationSummary>>,
+    pub fallback: Option<Box<LiteSearchFallbackArgs>>,
+}
+
+pub struct CoalescedLiteSearchItem {
+    pub prepared: PreparedLiteSearchCommit,
+    pub tx: oneshot::Sender<Response>,
+}
+
+#[derive(Default)]
+pub struct LiteSearchCoalescer {
+    pub leader_active: bool,
+    pub queue: VecDeque<CoalescedLiteSearchItem>,
+    pub in_flight_ops: HashSet<String>,
+}
+
+pub(crate) fn insert_operation_row_in_tx(
+    tx: &Transaction<'_>,
+    op_id: &str,
+    target_kind: &str,
+    target_id: &str,
+    stored_digest: &str,
+    state: &str,
+    result_version: &str,
+    result_json: &str,
+    now: &str,
+) -> StoreResult<()> {
+    let ins = tx.prepare_cached(
+        "INSERT INTO operations(op_id, target_kind, target_id, request_digest, state, result_version, result_json, settled_watermarks_json, write_receipt_id, error, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, '{}', '', '', ?8, ?8)",
+    );
+    let exec_res = match ins {
+        Ok(mut stmt) => stmt
+            .execute(params![
+                op_id,
+                target_kind,
+                target_id,
+                stored_digest,
+                state,
+                result_version,
+                result_json,
+                now,
+            ])
+            .map(|_| ()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = exec_res {
+        if e.to_string().contains("no such column") {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO operations(op_id, target_kind, target_id, request_digest, state, result_version, result_json, settled_watermarks_json, error, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, '{}', '', ?8, ?8)",
+            )?;
+            stmt.execute(params![
+                op_id,
+                target_kind,
+                target_id,
+                stored_digest,
+                state,
+                result_version,
+                result_json,
+                now,
+            ])?;
+        } else {
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
 
 fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
@@ -584,6 +699,90 @@ impl Server {
             normalized_docs.push(put_req);
         }
 
+        let can_coalesce = req.prepare != "inline"
+            && if_version.is_empty()
+            && docs.iter().all(|d| d.if_version.is_empty())
+            && {
+                if docs.len() <= 1 {
+                    true
+                } else {
+                    let mut uniq = HashSet::with_capacity(docs.len());
+                    docs.iter().all(|d| uniq.insert(d.id.as_str()))
+                }
+            };
+
+        if can_coalesce {
+            if let Some(user_hold) = self.users.try_acquire_ready_owner(admin, &owner) {
+                let not_replayed = op_id.is_empty()
+                    || matches!(user_hold.store().lookup_write_receipt(&op_id), Ok(None));
+                if not_replayed {
+                    let mut payload_opt = Some(CoalescedLiteWriteFallback {
+                        req,
+                        source_id,
+                        op_id,
+                        client_digest,
+                        if_version,
+                        docs,
+                        normalized_docs,
+                    });
+                    let rx_opt = {
+                        let mut cg = user_hold.lite_write_coalescer.lock();
+                        if cg.leader_active {
+                            let (tx, rx) = oneshot::channel();
+                            cg.queue.push_back(CoalescedLiteWriteItem {
+                                payload: payload_opt.take().expect("payload present"),
+                                tx,
+                            });
+                            Some(rx)
+                        } else {
+                            cg.leader_active = true;
+                            None
+                        }
+                    };
+                    if let Some(rx) = rx_opt {
+                        drop(user_hold);
+                        return match rx.await {
+                            Ok(Ok(resp)) => resp,
+                            Ok(Err(fb)) => {
+                                let me = Arc::clone(&self);
+                                tokio::task::spawn_blocking(move || {
+                                    me.lite_add_sync(
+                                        fb.req,
+                                        fb.source_id,
+                                        fb.op_id,
+                                        fb.client_digest,
+                                        fb.if_version,
+                                        fb.docs,
+                                        fb.normalized_docs,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|_| {
+                                    source_error(
+                                        "put",
+                                        &WorkspaceError::Other("lite add panicked".into()),
+                                    )
+                                })
+                            }
+                            Err(_) => source_error(
+                                "put",
+                                &WorkspaceError::Other("lite add panicked".into()),
+                            ),
+                        };
+                    }
+                    let leader_payload = payload_opt.take().expect("leader payload present");
+                    let me = Arc::clone(&self);
+                    return tokio::task::spawn_blocking(move || {
+                        me.run_coalesced_lite_write_leader(user_hold, leader_payload)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        source_error("put", &WorkspaceError::Other("lite add panicked".into()))
+                    });
+                }
+            }
+        }
+
         let me = Arc::clone(&self);
         tokio::task::spawn_blocking(move || {
             me.lite_add_sync(
@@ -602,9 +801,602 @@ impl Server {
         })
     }
 
+    fn run_coalesced_lite_write_leader(
+        self: &Arc<Self>,
+        user: UserHold,
+        first: CoalescedLiteWriteFallback,
+    ) -> Response {
+        struct LeaderGuard<'a> {
+            entry: &'a UserEntry,
+            active: bool,
+        }
+        impl Drop for LeaderGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let remaining: Vec<CoalescedLiteWriteItem> = {
+                    let mut cg = self.entry.lite_write_coalescer.lock();
+                    cg.leader_active = false;
+                    cg.queue.drain(..).collect()
+                };
+                for item in remaining {
+                    let _ = item.tx.send(Err(Box::new(item.payload)));
+                }
+            }
+        }
+
+        let mut guard = LeaderGuard {
+            entry: &user.entry,
+            active: true,
+        };
+        let mut leader_resp: Option<Response> = None;
+        let mut current: Option<(
+            CoalescedLiteWriteFallback,
+            Option<oneshot::Sender<Result<Response, Box<CoalescedLiteWriteFallback>>>>,
+        )> = Some((first, None));
+
+        while let Some((head, head_tx)) = current.take() {
+            let deliver_head =
+                |resp: Response,
+                 tx_opt: Option<oneshot::Sender<Result<Response, Box<CoalescedLiteWriteFallback>>>>,
+                 slot: &mut Option<Response>| {
+                    if let Some(tx) = tx_opt {
+                        let _ = tx.send(Ok(resp));
+                    } else {
+                        *slot = Some(resp);
+                    }
+                };
+
+            let wguard = user.lock_writes();
+
+            let mut same_src_followers: Vec<CoalescedLiteWriteItem> = Vec::new();
+            {
+                let mut cg = user.lite_write_coalescer.lock();
+                let mut keep = VecDeque::new();
+                while let Some(item) = cg.queue.pop_front() {
+                    if same_src_followers.len() < 64
+                        && item.payload.source_id == head.source_id
+                    {
+                        same_src_followers.push(item);
+                    } else {
+                        keep.push_back(item);
+                    }
+                }
+                cg.queue = keep;
+            }
+
+            let mut auto_create_spec: Option<SourceSpec> = None;
+            let src_exists_res = match user.store().source_exists(&head.source_id) {
+                Ok(true) => Ok(true),
+                Ok(false) => {
+                    let mut spec = SourceSpec {
+                        id: head.source_id.clone(),
+                        name: first_non_empty(&[
+                            &head.req.source_name,
+                            &head.req.name,
+                            &head.source_id,
+                        ])
+                        .to_string(),
+                        writes: "append".to_string(),
+                        consolidation: "manual".to_string(),
+                        ..Default::default()
+                    };
+                    match validate_source_spec(&mut spec) {
+                        Ok(()) => {
+                            auto_create_spec = Some(spec);
+                            Ok(false)
+                        }
+                        Err(v_err) => Err(("register", v_err)),
+                    }
+                }
+                Err(e) => Err(("put", e)),
+            };
+
+            let src_existed = match src_exists_res {
+                Ok(existed) => existed,
+                Err((op_name, err)) => {
+                    drop(wguard);
+                    if !same_src_followers.is_empty() {
+                        let mut cg = user.lite_write_coalescer.lock();
+                        for item in same_src_followers.into_iter().rev() {
+                            cg.queue.push_front(item);
+                        }
+                    }
+                    deliver_head(
+                        source_error(op_name, &WorkspaceError::Store(err)),
+                        head_tx,
+                        &mut leader_resp,
+                    );
+                    let mut cg = user.lite_write_coalescer.lock();
+                    if let Some(next_item) = cg.queue.pop_front() {
+                        current = Some((next_item.payload, Some(next_item.tx)));
+                        continue;
+                    }
+                    cg.leader_active = false;
+                    guard.active = false;
+                    break;
+                }
+            };
+
+            let existing_doc_map: HashMap<String, SourceDocument> = if src_existed {
+                let mut cand_ids: Vec<String> = Vec::with_capacity(
+                    head.normalized_docs.len()
+                        + same_src_followers
+                            .iter()
+                            .map(|f| f.payload.normalized_docs.len())
+                            .sum::<usize>(),
+                );
+                let mut cand_seen: HashSet<&str> = HashSet::new();
+                for d in &head.normalized_docs {
+                    if cand_seen.insert(d.id.as_str()) {
+                        cand_ids.push(d.id.clone());
+                    }
+                }
+                for f in &same_src_followers {
+                    for d in &f.payload.normalized_docs {
+                        if cand_seen.insert(d.id.as_str()) {
+                            cand_ids.push(d.id.clone());
+                        }
+                    }
+                }
+                match user
+                    .store()
+                    .get_source_documents_by_ids(&head.source_id, &cand_ids)
+                {
+                    Ok(m) => m,
+                    Err(_) => HashMap::new(),
+                }
+            } else {
+                HashMap::new()
+            };
+
+            let check_item_eligible = |item_fb: &CoalescedLiteWriteFallback,
+                                       seen_docs: &HashSet<String>,
+                                       seen_ops: &HashSet<String>|
+             -> bool {
+                if !item_fb.op_id.is_empty() {
+                    if seen_ops.contains(&item_fb.op_id) {
+                        return false;
+                    }
+                    if !matches!(
+                        user.store().lookup_write_receipt(&item_fb.op_id),
+                        Ok(None)
+                    ) {
+                        return false;
+                    }
+                }
+                for d in &item_fb.normalized_docs {
+                    if seen_docs.contains(&d.id) || existing_doc_map.contains_key(&d.id) {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            let mut batch_ids: HashSet<String> = HashSet::new();
+            let mut batch_op_ids: HashSet<String> = HashSet::new();
+            let head_pure_insert = check_item_eligible(&head, &batch_ids, &batch_op_ids);
+
+            if !head_pure_insert {
+                drop(wguard);
+                if !same_src_followers.is_empty() {
+                    let mut cg = user.lite_write_coalescer.lock();
+                    for item in same_src_followers.into_iter().rev() {
+                        cg.queue.push_front(item);
+                    }
+                }
+                let resp = self.lite_add_sync_with_user(
+                    &user.entry,
+                    head.req,
+                    head.source_id,
+                    head.op_id,
+                    head.client_digest,
+                    head.if_version,
+                    head.docs,
+                    head.normalized_docs,
+                );
+                deliver_head(resp, head_tx, &mut leader_resp);
+            } else {
+                for d in &head.normalized_docs {
+                    batch_ids.insert(d.id.clone());
+                }
+                if !head.op_id.is_empty() {
+                    batch_op_ids.insert(head.op_id.clone());
+                }
+                let mut accepted: Vec<CoalescedLiteWriteItem> =
+                    Vec::with_capacity(same_src_followers.len());
+                let mut deferred: Vec<CoalescedLiteWriteItem> = Vec::new();
+                for item in same_src_followers {
+                    if check_item_eligible(&item.payload, &batch_ids, &batch_op_ids) {
+                        for d in &item.payload.normalized_docs {
+                            batch_ids.insert(d.id.clone());
+                        }
+                        if !item.payload.op_id.is_empty() {
+                            batch_op_ids.insert(item.payload.op_id.clone());
+                        }
+                        accepted.push(item);
+                    } else {
+                        deferred.push(item);
+                    }
+                }
+                if !deferred.is_empty() {
+                    let mut cg = user.lite_write_coalescer.lock();
+                    for item in deferred.into_iter().rev() {
+                        cg.queue.push_front(item);
+                    }
+                }
+
+                let make_receipt_for =
+                    |fb: &CoalescedLiteWriteFallback| -> (Option<WriteReceiptSpec>, Option<horizon_store::SyncSourceResponseFn>) {
+                        if fb.op_id.is_empty() {
+                            return (None, None);
+                        }
+                        let canonical_payload = CanonicalLiteAddPayload {
+                            if_version: &fb.if_version,
+                            prepare: &fb.req.prepare,
+                            records: fb.docs.iter().map(CanonicalLiteAddRecord::from).collect(),
+                            route: "lite_add",
+                            source_id: &fb.source_id,
+                            write_mode: &fb.req.write_mode,
+                        };
+                        let encoded_digest = encode_request_digest(
+                            &fb.client_digest,
+                            &canonical_request_digest(&canonical_payload),
+                        );
+                        let spec = WriteReceiptSpec {
+                            op_id: fb.op_id.clone(),
+                            action: TARGET_LITE_ADD.to_string(),
+                            source_id: fb.source_id.clone(),
+                            request_digest: encoded_digest,
+                            build_response: None,
+                            committed: WriteReceipt::default(),
+                            replayed: false,
+                        };
+                        let ids_cb: Vec<String> =
+                            fb.normalized_docs.iter().map(|d| d.id.clone()).collect();
+                        let sid_cb = fb.source_id.clone();
+                        let oid_cb = fb.op_id.clone();
+                        let cb: horizon_store::SyncSourceResponseFn = Arc::new(
+                            move |res: &SyncSourceResult, rev: &str, rid: &str| {
+                                let up_map: HashMap<&str, &SourceDocument> = res
+                                    .upserted
+                                    .iter()
+                                    .map(|d| (d.id.as_str(), d))
+                                    .collect();
+                                let mut docs_out = Vec::with_capacity(ids_cb.len());
+                                for id in &ids_cb {
+                                    if let Some(&d) = up_map.get(id.as_str()) {
+                                        docs_out.push(d.clone());
+                                    } else {
+                                        docs_out.push(SourceDocument::default());
+                                    }
+                                }
+                                let v1_records = to_v1_source_records(&docs_out);
+                                let mut m = serde_json::Map::with_capacity(11);
+                                m.insert(
+                                    "sourceId".to_string(),
+                                    JsonValue::String(sid_cb.clone()),
+                                );
+                                m.insert(
+                                    "source".to_string(),
+                                    serde_json::to_value(to_v1_source(&res.source))
+                                        .unwrap_or(JsonValue::Null),
+                                );
+                                m.insert(
+                                    "records".to_string(),
+                                    serde_json::to_value(&v1_records)
+                                        .unwrap_or(JsonValue::Array(Vec::new())),
+                                );
+                                m.insert("written".to_string(), json!(v1_records.len()));
+                                m.insert("replaced".to_string(), JsonValue::Bool(false));
+                                m.insert("unchanged".to_string(), JsonValue::Bool(false));
+                                m.insert("revision".to_string(), JsonValue::String(rev.to_string()));
+                                m.insert("replayed".to_string(), JsonValue::Bool(false));
+                                if v1_records.len() == 1 {
+                                    let first_id = v1_records[0].id.clone();
+                                    if let Ok(rv) = serde_json::to_value(&v1_records[0]) {
+                                        m.insert("record".to_string(), rv);
+                                    }
+                                    m.insert("recordId".to_string(), JsonValue::String(first_id));
+                                }
+                                m.insert("opId".to_string(), JsonValue::String(oid_cb.clone()));
+                                if !rid.is_empty() {
+                                    m.insert(
+                                        "writeReceiptId".to_string(),
+                                        JsonValue::String(rid.to_string()),
+                                    );
+                                }
+                                serde_json::to_string(&JsonValue::Object(m))
+                                    .unwrap_or_else(|_| "{}".to_string())
+                            },
+                        );
+                        (Some(spec), Some(cb))
+                    };
+
+                let total_upserts = head.normalized_docs.len()
+                    + accepted
+                        .iter()
+                        .map(|a| a.payload.normalized_docs.len())
+                        .sum::<usize>();
+                let mut sync_upserts = Vec::with_capacity(total_upserts);
+                sync_upserts.extend(head.normalized_docs.iter().cloned());
+                for item in &accepted {
+                    sync_upserts.extend(item.payload.normalized_docs.iter().cloned());
+                }
+
+                let (head_receipt, head_build_resp) = make_receipt_for(&head);
+                let mut extra_receipts: Vec<ExtraSyncReceipt> = Vec::new();
+                let mut follower_extra_idx: Vec<Option<usize>> =
+                    Vec::with_capacity(accepted.len());
+                for item in &accepted {
+                    let (r_opt, b_opt) = make_receipt_for(&item.payload);
+                    if let Some(rspec) = r_opt {
+                        let idx = extra_receipts.len();
+                        extra_receipts.push(ExtraSyncReceipt {
+                            receipt: rspec,
+                            build_response: b_opt,
+                        });
+                        follower_extra_idx.push(Some(idx));
+                    } else {
+                        follower_extra_idx.push(None);
+                    }
+                }
+
+                let mut sync_req = SyncSourceRequest {
+                    source_id: head.source_id.clone(),
+                    upserts: sync_upserts,
+                    deletes: Vec::new(),
+                    auto_create_source: auto_create_spec,
+                    receipt: head_receipt,
+                    build_response: head_build_resp,
+                };
+
+                let sync_res = user.store().sync_source_documents_with_receipts(
+                    user.agent().overlay().map(|v| v.as_ref()),
+                    &mut sync_req,
+                    &mut extra_receipts,
+                );
+
+                match sync_res {
+                    Ok(res) => {
+                        let upserted_by_id: HashMap<&str, &SourceDocument> = res
+                            .upserted
+                            .iter()
+                            .map(|d| (d.id.as_str(), d))
+                            .collect();
+                        let src_json = serde_json::to_value(to_v1_source(&res.source))
+                            .unwrap_or(JsonValue::Null);
+
+                        if res.source.spec.consolidation == "background" {
+                            if let Some(ref sched) = self.sched {
+                                let total_len: usize = head
+                                    .normalized_docs
+                                    .iter()
+                                    .map(|d| d.content.len())
+                                    .sum::<usize>()
+                                    + accepted
+                                        .iter()
+                                        .flat_map(|a| a.payload.normalized_docs.iter())
+                                        .map(|d| d.content.len())
+                                        .sum::<usize>();
+                                sched.notify(user.key(), total_len as i64);
+                            }
+                        }
+
+                        let build_single_resp = |norm_docs: &[PutSourceDocumentRequest],
+                                                 sid: &str,
+                                                 oid: &str,
+                                                 rspec_opt: Option<&WriteReceiptSpec>|
+                         -> Response {
+                            if let Some(rspec) = rspec_opt {
+                                if rspec.replayed {
+                                    let mut rmap: serde_json::Map<String, JsonValue> =
+                                        match serde_json::from_str::<JsonValue>(
+                                            &rspec.committed.response_json,
+                                        ) {
+                                            Ok(JsonValue::Object(m)) => m,
+                                            _ => serde_json::Map::new(),
+                                        };
+                                    rmap.insert("replayed".to_string(), JsonValue::Bool(true));
+                                    if !oid.is_empty() {
+                                        rmap.insert(
+                                            "opId".to_string(),
+                                            JsonValue::String(oid.to_string()),
+                                        );
+                                        if !rmap.contains_key("writeReceiptId")
+                                            && !rspec.committed.receipt_id.is_empty()
+                                        {
+                                            rmap.insert(
+                                                "writeReceiptId".to_string(),
+                                                JsonValue::String(
+                                                    rspec.committed.receipt_id.clone(),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    return write_json(StatusCode::OK, &JsonValue::Object(rmap));
+                                }
+                            }
+                            let mut docs_out = Vec::with_capacity(norm_docs.len());
+                            for d in norm_docs {
+                                if let Some(&up) = upserted_by_id.get(d.id.as_str()) {
+                                    docs_out.push(up.clone());
+                                } else {
+                                    docs_out.push(SourceDocument::default());
+                                }
+                            }
+                            let v1_records = to_v1_source_records(&docs_out);
+                            let mut m = serde_json::Map::with_capacity(11);
+                            m.insert("sourceId".to_string(), JsonValue::String(sid.to_string()));
+                            m.insert("source".to_string(), src_json.clone());
+                            m.insert(
+                                "records".to_string(),
+                                serde_json::to_value(&v1_records)
+                                    .unwrap_or(JsonValue::Array(Vec::new())),
+                            );
+                            m.insert("written".to_string(), json!(v1_records.len()));
+                            m.insert("replaced".to_string(), JsonValue::Bool(false));
+                            m.insert("unchanged".to_string(), JsonValue::Bool(false));
+                            m.insert(
+                                "revision".to_string(),
+                                JsonValue::String(res.revision.clone()),
+                            );
+                            m.insert("replayed".to_string(), JsonValue::Bool(false));
+                            if v1_records.len() == 1 {
+                                let first_id = v1_records[0].id.clone();
+                                if let Ok(rv) = serde_json::to_value(&v1_records[0]) {
+                                    m.insert("record".to_string(), rv);
+                                }
+                                m.insert("recordId".to_string(), JsonValue::String(first_id));
+                            }
+                            if !oid.is_empty() {
+                                m.insert("opId".to_string(), JsonValue::String(oid.to_string()));
+                                if let Some(rspec) = rspec_opt {
+                                    if !rspec.committed.receipt_id.is_empty() {
+                                        m.insert(
+                                            "writeReceiptId".to_string(),
+                                            JsonValue::String(rspec.committed.receipt_id.clone()),
+                                        );
+                                    }
+                                }
+                            }
+                            write_json(StatusCode::OK, &JsonValue::Object(m))
+                        };
+
+                        let want_sse = self.has_event_subscribers();
+                        let head_resp = build_single_resp(
+                            &head.normalized_docs,
+                            &head.source_id,
+                            &head.op_id,
+                            sync_req.receipt.as_ref(),
+                        );
+                        let mut follower_resps = Vec::with_capacity(accepted.len());
+                        for (idx, item) in accepted.into_iter().enumerate() {
+                            let rspec_ref = follower_extra_idx[idx]
+                                .map(|ei| &extra_receipts[ei].receipt);
+                            let r = build_single_resp(
+                                &item.payload.normalized_docs,
+                                &item.payload.source_id,
+                                &item.payload.op_id,
+                                rspec_ref,
+                            );
+                            let appended_locs = if want_sse {
+                                let mut locs = Vec::new();
+                                for d in &item.payload.normalized_docs {
+                                    let loc = d.locator.trim();
+                                    if loc.is_empty() {
+                                        locs.clear();
+                                        break;
+                                    }
+                                    locs.push(loc.to_string());
+                                }
+                                Some(locs)
+                            } else {
+                                None
+                            };
+                            follower_resps.push((item.tx, r, appended_locs));
+                        }
+                        let head_locs = if want_sse {
+                            let mut locs = Vec::new();
+                            for d in &head.normalized_docs {
+                                let loc = d.locator.trim();
+                                if loc.is_empty() {
+                                    locs.clear();
+                                    break;
+                                }
+                                locs.push(loc.to_string());
+                            }
+                            Some(locs)
+                        } else {
+                            None
+                        };
+
+                        drop(wguard);
+
+                        if let Some(locs) = head_locs {
+                            self.emit_source_updated(&user.entry, &head.source_id, locs);
+                        }
+                        for (tx, r, locs_opt) in follower_resps {
+                            if let Some(locs) = locs_opt {
+                                self.emit_source_updated(&user.entry, &head.source_id, locs);
+                            }
+                            let _ = tx.send(Ok(r));
+                        }
+                        deliver_head(head_resp, head_tx, &mut leader_resp);
+                    }
+                    Err(e) => {
+                        drop(wguard);
+                        for item in accepted {
+                            let _ = item.tx.send(Err(Box::new(item.payload)));
+                        }
+                        deliver_head(
+                            source_error("put", &WorkspaceError::Store(e)),
+                            head_tx,
+                            &mut leader_resp,
+                        );
+                    }
+                }
+            }
+
+            let mut cg = user.lite_write_coalescer.lock();
+            if let Some(next_item) = cg.queue.pop_front() {
+                current = Some((next_item.payload, Some(next_item.tx)));
+            } else {
+                cg.leader_active = false;
+                guard.active = false;
+                break;
+            }
+        }
+
+        leader_resp.unwrap_or_else(|| {
+            source_error("put", &WorkspaceError::Other("lite add panicked".into()))
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lite_add_sync(
         self: &Arc<Self>,
+        req: LiteAddRequest,
+        source_id: String,
+        op_id: String,
+        client_digest: String,
+        if_version: String,
+        docs: Vec<LiteAddDocSpec>,
+        normalized_docs: Vec<PutSourceDocumentRequest>,
+    ) -> Response {
+        let timeout = self.search_timeout.max(Duration::from_secs(30));
+        let (ctx, _cancel) = CallContext::background().with_timeout(timeout);
+
+        let acq = if !req.key.is_empty() {
+            self.users.acquire_key(&ctx, &req.key, false)
+        } else {
+            self.users.acquire(&ctx, &req.user_id, true)
+        };
+        let user = match acq {
+            Ok(Some(u)) => UserHold::new(Arc::clone(&self.users), u),
+            Ok(None) => {
+                return source_error("put", &WorkspaceError::Store(StoreError::SourceNotFound))
+            }
+            Err(e) => return source_error("put", &WorkspaceError::from_registry_err(e)),
+        };
+
+        self.lite_add_sync_with_user(
+            &user.entry,
+            req,
+            source_id,
+            op_id,
+            client_digest,
+            if_version,
+            docs,
+            normalized_docs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lite_add_sync_with_user(
+        self: &Arc<Self>,
+        user_entry_ref: &Arc<UserEntry>,
         req: LiteAddRequest,
         source_id: String,
         op_id: String,
@@ -628,19 +1420,7 @@ impl Server {
 
         let timeout = self.search_timeout.max(Duration::from_secs(30));
         let (ctx, _cancel) = CallContext::background().with_timeout(timeout);
-
-        let acq = if !req.key.is_empty() {
-            self.users.acquire_key(&ctx, &req.key, false)
-        } else {
-            self.users.acquire(&ctx, &req.user_id, true)
-        };
-        let user = match acq {
-            Ok(Some(u)) => UserHold::new(Arc::clone(&self.users), u),
-            Ok(None) => {
-                return source_error("put", &WorkspaceError::Store(StoreError::SourceNotFound))
-            }
-            Err(e) => return source_error("put", &WorkspaceError::from_registry_err(e)),
-        };
+        let user = user_entry_ref;
 
         let run_inline_prepare = |me: &Arc<Self>,
                                   user_entry: &Arc<UserEntry>|
@@ -720,7 +1500,7 @@ impl Server {
                         replay_map.insert("operation".to_string(), st_val);
                     }
                 } else {
-                    match run_inline_prepare(self, &user.entry) {
+                    match run_inline_prepare(self, user) {
                         Ok((folded_src, op_st)) => {
                             if !folded_src.spec.id.is_empty() {
                                 if let Ok(sv) = serde_json::to_value(to_v1_source(&folded_src)) {
@@ -807,24 +1587,38 @@ impl Server {
         let mut any_replaced = false;
         let mut all_unchanged = true;
 
+        let mut preloaded_docs: HashMap<String, SourceDocument> =
+            if auto_create_spec.is_none() && existing_src.documents > 0 {
+                let mut uniq_ids = Vec::with_capacity(normalized_docs.len());
+                let mut seen_ids = HashSet::with_capacity(normalized_docs.len());
+                for d in &normalized_docs {
+                    if seen_ids.insert(d.id.as_str()) {
+                        uniq_ids.push(d.id.clone());
+                    }
+                }
+                match user
+                    .store()
+                    .get_source_documents_by_ids(&source_id, &uniq_ids)
+                {
+                    Ok(m) => m,
+                    Err(e) => {
+                        drop(wguard);
+                        return source_error("put", &WorkspaceError::Store(e));
+                    }
+                }
+            } else {
+                HashMap::new()
+            };
+
         for (i, raw_spec) in docs.iter().enumerate() {
             let mut put_req = normalized_docs[i].clone();
             let eff_if_ver = put_req.if_version.clone();
             if !sim_by_id.contains_key(&put_req.id) {
                 let mut st = SimDocState::default();
-                if auto_create_spec.is_none() {
-                    match user.store().get_source_document(&source_id, &put_req.id) {
-                        Ok(ex) => {
-                            st.exists = true;
-                            st.pre_existing_doc = ex.clone();
-                            st.current = ex;
-                        }
-                        Err(e) if e.is_source_not_found() => {}
-                        Err(e) => {
-                            drop(wguard);
-                            return source_error("put", &WorkspaceError::Store(e));
-                        }
-                    }
+                if let Some(ex) = preloaded_docs.remove(&put_req.id) {
+                    st.exists = true;
+                    st.pre_existing_doc = ex.clone();
+                    st.current = ex;
                 }
                 sim_by_id.insert(put_req.id.clone(), st);
             }
@@ -1186,11 +1980,11 @@ impl Server {
                     appended.push(loc.to_string());
                 }
             }
-            self.emit_source_updated(&user.entry, &source_id, appended);
+            self.emit_source_updated(user, &source_id, appended);
         }
 
         if req.prepare == "inline" {
-            match run_inline_prepare(self, &user.entry) {
+            match run_inline_prepare(self, user) {
                 Ok((folded_src, op_st)) => {
                     if !folded_src.spec.id.is_empty() {
                         if let Ok(sv) = serde_json::to_value(to_v1_source(&folded_src)) {
@@ -1200,7 +1994,7 @@ impl Server {
                     if let Ok(ov) = serde_json::to_value(&op_st) {
                         resp_map.insert("operation".to_string(), ov);
                     }
-                    self.emit_consolidated(&user.entry, &source_id, &Scope::default(), None);
+                    self.emit_consolidated(user, &source_id, &Scope::default(), None);
                 }
                 Err(prep_err) => return source_error("consolidate", &prep_err),
             }
@@ -1313,6 +2107,28 @@ impl Server {
             );
         }
 
+        if !self.has_models()
+            && !self.aml_compat
+            && self.search_gate.is_none()
+        {
+            if let Some(user_hold) = self.users.try_acquire_ready_owner(admin, &owner) {
+                return self
+                    .serve_lite_search_model_free_fast(
+                        user_hold,
+                        owner,
+                        query,
+                        recent,
+                        source_ids,
+                        source_ids_present,
+                        top_k,
+                        max_chars,
+                        op_id,
+                        client_digest,
+                    )
+                    .await;
+            }
+        }
+
         let me = Arc::clone(&self);
         tokio::task::spawn_blocking(move || {
             me.lite_search_sync(
@@ -1329,6 +2145,564 @@ impl Server {
         })
         .await
         .unwrap_or_else(|_| {
+            source_error("search", &WorkspaceError::Other("lite search panicked".into()))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_lite_search_model_free_fast(
+        self: Arc<Self>,
+        user_hold: UserHold,
+        owner: ViewOwner,
+        query: String,
+        recent: Vec<Message>,
+        source_ids: Vec<String>,
+        source_ids_present: bool,
+        top_k: usize,
+        max_chars: usize,
+        op_id: String,
+        client_digest: String,
+    ) -> Response {
+        struct InFlightOpGuard {
+            entry: Arc<UserEntry>,
+            op_id: Option<String>,
+        }
+        impl Drop for InFlightOpGuard {
+            fn drop(&mut self) {
+                if let Some(ref id) = self.op_id {
+                    self.entry.lite_search_coalescer.lock().in_flight_ops.remove(id);
+                }
+            }
+        }
+
+        if !source_ids.is_empty() {
+            if let Err(e) = user_hold.agent().check_sources_exist(&source_ids) {
+                return source_error("search", &WorkspaceError::Store(e));
+            }
+        }
+
+        let timeout = self.search_timeout.max(Duration::from_secs(30));
+        let (ctx, _cancel) = CallContext::background().with_timeout(timeout);
+
+        let mut eff_top_k = self.top_k(top_k);
+        if self.max_items > 0 {
+            eff_top_k = eff_top_k.min(self.max_items);
+        }
+        let mut eff_max_chars = max_chars;
+        if eff_max_chars == 0 {
+            eff_max_chars = 1200;
+            if let Some(ref vc) = self.config.memory_config.view {
+                if vc.character_limit() > 0 {
+                    eff_max_chars = vc.character_limit();
+                }
+            }
+        }
+
+        let mut sorted_srcs = source_ids.clone();
+        sorted_srcs.sort();
+        let built_spec = ViewSpec {
+            id: "lite-search".to_string(),
+            task: query.clone(),
+            source: "search".to_string(),
+            scope: Scope {
+                source_ids: sorted_srcs.clone(),
+                ..Default::default()
+            },
+            top_k: eff_top_k,
+            max_items: eff_top_k,
+            max_characters: eff_max_chars,
+            preset: PRESET_HORIZON_V1.to_string(),
+            ..Default::default()
+        };
+
+        let canonical_payload = CanonicalLiteSearchPayload {
+            max_characters: eff_max_chars,
+            policy: self.view_search_policy(),
+            preset: built_spec.preset.clone(),
+            query: query.clone(),
+            recent: recent
+                .iter()
+                .map(|m| CanonicalLiteMessage {
+                    role: m.role.clone(),
+                    text: m.text.clone(),
+                })
+                .collect(),
+            route: "lite_search",
+            signature: self.current_build_signature(&built_spec),
+            source_ids: if source_ids_present || !sorted_srcs.is_empty() {
+                Some(sorted_srcs.clone())
+            } else {
+                None
+            },
+            top_k: eff_top_k,
+        };
+        let encoded_digest = encode_request_digest(
+            &client_digest,
+            &canonical_request_digest(&canonical_payload),
+        );
+        let target_id = if sorted_srcs.is_empty() {
+            DEFAULT_LITE_SOURCE_ID.to_string()
+        } else {
+            sorted_srcs.join(",")
+        };
+
+        let explicit_op = !op_id.is_empty();
+        let mut inflight_guard = InFlightOpGuard {
+            entry: Arc::clone(&user_hold.entry),
+            op_id: None,
+        };
+        if explicit_op {
+            let active_key = format!("{}\0{}", user_hold.key(), op_id);
+            let eligible = !user_hold.has_pending_op_recovery()
+                && !self.active_ops.lock().contains_key(&active_key)
+                && matches!(
+                    user_hold.store().check_operation_replay(
+                        &op_id,
+                        TARGET_LITE_SEARCH,
+                        &encoded_digest
+                    ),
+                    Ok(None)
+                )
+                && matches!(user_hold.store().lookup_write_receipt(&op_id), Ok(None))
+                && user_hold
+                    .lite_search_coalescer
+                    .lock()
+                    .in_flight_ops
+                    .insert(op_id.clone());
+            if !eligible {
+                drop(inflight_guard);
+                drop(user_hold);
+                let me = Arc::clone(&self);
+                return tokio::task::spawn_blocking(move || {
+                    me.lite_search_sync(
+                        owner,
+                        query,
+                        recent,
+                        source_ids,
+                        source_ids_present,
+                        top_k,
+                        max_chars,
+                        op_id,
+                        client_digest,
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    source_error("search", &WorkspaceError::Other("lite search panicked".into()))
+                });
+            }
+            inflight_guard.op_id = Some(op_id.clone());
+        }
+
+        let effective_op_id = if explicit_op {
+            op_id.clone()
+        } else {
+            format!("op_auto_{}", new_request_id())
+        };
+
+        let prep_res: Result<PreparedLiteSearchCommit, ()> = (|| {
+            let (lex_items, lex_view) = self
+                .lexical_search_for_scope(
+                    &ctx,
+                    &user_hold.entry,
+                    &built_spec.scope,
+                    &built_spec.task,
+                    &recent,
+                    eff_top_k,
+                )
+                .map_err(|_| ())?;
+            let mut snap_val = self.view_search_snapshot_with_user(
+                Some(&user_hold.entry),
+                &built_spec,
+                lex_items,
+                &lex_view,
+            );
+            let (trimmed_items, trimmed_sources, rendered_content) =
+                trim_items_by_unicode_chars(&snap_val.items, &snap_val.sources, max_chars);
+            snap_val.items = trimmed_items.clone();
+            snap_val.sources = trimmed_sources.clone();
+
+            let mut summaries = build_citation_summaries(
+                &user_hold.store(),
+                &snap_val.raw_revision,
+                &trimmed_items,
+                &trimmed_sources,
+            )
+            .map_err(|_| ())?;
+            if self.current_safety_mask() {
+                for cites in summaries.values_mut() {
+                    for c in cites.iter_mut() {
+                        c.title = mask(&c.title).0;
+                    }
+                }
+            }
+
+            let mask_on = self.current_safety_mask();
+            let sig_fn = self.build_signature_fn();
+            verify_snapshot_deliverable(
+                &user_hold.store(),
+                self.users.dir(user_hold.key()),
+                &built_spec,
+                Some(&snap_val),
+                &self.view_search_policy(),
+                CURRENT_DELIVERY_POLICY_VERSION,
+                Some(mask_on),
+                Some(&sig_fn),
+            )
+            .map_err(|_| ())?;
+
+            let fallback = if explicit_op {
+                Some(Box::new(LiteSearchFallbackArgs {
+                    owner: owner.clone(),
+                    query: query.clone(),
+                    recent: recent.clone(),
+                    source_ids: source_ids.clone(),
+                    source_ids_present,
+                    top_k,
+                    max_chars,
+                    op_id: effective_op_id.clone(),
+                    client_digest: client_digest.clone(),
+                }))
+            } else {
+                None
+            };
+
+            Ok(PreparedLiteSearchCommit {
+                op_id: effective_op_id.clone(),
+                target_id,
+                encoded_digest,
+                built_spec,
+                snap_val,
+                rendered_content,
+                trimmed_items,
+                trimmed_sources,
+                summaries,
+                fallback,
+            })
+        })();
+
+        let prepared = match prep_res {
+            Ok(p) => {
+                let _ = inflight_guard.op_id.take();
+                p
+            }
+            Err(()) => {
+                drop(inflight_guard);
+                drop(user_hold);
+                let me = Arc::clone(&self);
+                return tokio::task::spawn_blocking(move || {
+                    me.lite_search_sync(
+                        owner,
+                        query,
+                        recent,
+                        source_ids,
+                        source_ids_present,
+                        top_k,
+                        max_chars,
+                        effective_op_id,
+                        client_digest,
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    source_error("search", &WorkspaceError::Other("lite search panicked".into()))
+                });
+            }
+        };
+
+        let mut prep_opt = Some(prepared);
+        let rx_opt = {
+            let mut cg = user_hold.lite_search_coalescer.lock();
+            if cg.leader_active {
+                let (tx, rx) = oneshot::channel();
+                cg.queue.push_back(CoalescedLiteSearchItem {
+                    prepared: prep_opt.take().expect("prepared present"),
+                    tx,
+                });
+                Some(rx)
+            } else {
+                cg.leader_active = true;
+                None
+            }
+        };
+
+        if let Some(rx) = rx_opt {
+            drop(user_hold);
+            return rx.await.unwrap_or_else(|_| {
+                source_error("search", &WorkspaceError::Other("lite search panicked".into()))
+            });
+        }
+
+        let leader_prep = prep_opt.take().expect("leader prepared present");
+        let me = Arc::clone(&self);
+        tokio::task::spawn_blocking(move || {
+            me.run_coalesced_lite_search_leader(user_hold, leader_prep)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            source_error("search", &WorkspaceError::Other("lite search panicked".into()))
+        })
+    }
+
+    fn run_coalesced_lite_search_leader(
+        self: &Arc<Self>,
+        user: UserHold,
+        first: PreparedLiteSearchCommit,
+    ) -> Response {
+        struct SearchLeaderGuard<'a> {
+            entry: &'a UserEntry,
+            active: bool,
+        }
+        impl Drop for SearchLeaderGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let remaining: Vec<CoalescedLiteSearchItem> = {
+                    let mut cg = self.entry.lite_search_coalescer.lock();
+                    cg.leader_active = false;
+                    cg.in_flight_ops.clear();
+                    cg.queue.drain(..).collect()
+                };
+                for item in remaining {
+                    let _ = item.tx.send(source_error(
+                        "search",
+                        &WorkspaceError::Other("lite search panicked".into()),
+                    ));
+                }
+            }
+        }
+
+        let mut guard = SearchLeaderGuard {
+            entry: &user.entry,
+            active: true,
+        };
+        let mut leader_resp: Option<Response> = None;
+        let mut current: Option<(PreparedLiteSearchCommit, Option<oneshot::Sender<Response>>)> =
+            Some((first, None));
+
+        while let Some((head, head_tx)) = current.take() {
+            let deliver =
+                |resp: Response,
+                 tx_opt: Option<oneshot::Sender<Response>>,
+                 slot: &mut Option<Response>| {
+                    if let Some(tx) = tx_opt {
+                        let _ = tx.send(resp);
+                    } else {
+                        *slot = Some(resp);
+                    }
+                };
+
+            let wguard = user.lock_writes();
+            let followers: Vec<CoalescedLiteSearchItem> = {
+                let mut cg = user.lite_search_coalescer.lock();
+                let take_n = cg.queue.len().min(64);
+                cg.queue.drain(..take_n).collect()
+            };
+
+            let store = user.store();
+            let cur_rev = store.current_revision().unwrap_or_default();
+            let policy = self.view_search_policy();
+            let mask_on = self.current_safety_mask();
+            let sig_fn = self.build_signature_fn();
+            let user_dir = self.users.dir(user.key());
+
+            let verify_if_changed = |p: &PreparedLiteSearchCommit| -> Result<(), WorkspaceError> {
+                if !cur_rev.is_empty() && cur_rev == p.snap_val.raw_revision {
+                    return Ok(());
+                }
+                verify_snapshot_deliverable(
+                    &store,
+                    user_dir.clone(),
+                    &p.built_spec,
+                    Some(&p.snap_val),
+                    &policy,
+                    CURRENT_DELIVERY_POLICY_VERSION,
+                    Some(mask_on),
+                    Some(&sig_fn),
+                )
+                .map(|_| ())
+                .map_err(|f_err| {
+                    op_security_fence_from_err(
+                        &p.op_id,
+                        &p.snap_val.raw_revision,
+                        WorkspaceError::from(f_err),
+                    )
+                })
+            };
+
+            let persist_failed_op = |p: &PreparedLiteSearchCommit, err: &WorkspaceError| {
+                if store
+                    .create_or_get_operation(
+                        OperationStatus {
+                            op_id: p.op_id.clone(),
+                            target_kind: TARGET_LITE_SEARCH.to_string(),
+                            target_id: p.target_id.clone(),
+                            request_digest: p.encoded_digest.clone(),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .is_ok()
+                {
+                    let _ = store.finish_operation_failed_or_unknown(
+                        &p.op_id,
+                        false,
+                        &err.to_string(),
+                    );
+                }
+            };
+
+            let mut valid_batch: Vec<(PreparedLiteSearchCommit, Option<oneshot::Sender<Response>>)> =
+                Vec::with_capacity(1 + followers.len());
+            let mut raced_fallbacks: Vec<(Box<LiteSearchFallbackArgs>, Option<oneshot::Sender<Response>>)> =
+                Vec::new();
+            let mut finished_explicit_ids: Vec<String> = Vec::new();
+
+            let mut classify_item =
+                |mut p: PreparedLiteSearchCommit, tx_opt: Option<oneshot::Sender<Response>>| {
+                    if p.fallback.is_some() {
+                        finished_explicit_ids.push(p.op_id.clone());
+                        let raced = !matches!(
+                            store.check_operation_replay(
+                                &p.op_id,
+                                TARGET_LITE_SEARCH,
+                                &p.encoded_digest
+                            ),
+                            Ok(None)
+                        ) || !matches!(store.lookup_write_receipt(&p.op_id), Ok(None));
+                        if raced {
+                            if let Some(fb) = p.fallback.take() {
+                                raced_fallbacks.push((fb, tx_opt));
+                                return;
+                            }
+                        }
+                    }
+                    match verify_if_changed(&p) {
+                        Ok(()) => valid_batch.push((p, tx_opt)),
+                        Err(f_err) => {
+                            persist_failed_op(&p, &f_err);
+                            deliver(source_error("search", &f_err), tx_opt, &mut leader_resp);
+                        }
+                    }
+                };
+
+            classify_item(head, head_tx);
+            for f in followers {
+                classify_item(f.prepared, Some(f.tx));
+            }
+
+            if !valid_batch.is_empty() {
+                let mut tx_channels: Vec<Option<oneshot::Sender<Response>>> =
+                    Vec::with_capacity(valid_batch.len());
+                let mut batch_reqs: Vec<InstantOperationRequest> =
+                    Vec::with_capacity(valid_batch.len());
+
+                for (fp, ftx_opt) in valid_batch {
+                    tx_channels.push(ftx_opt);
+                    let rev = fp.snap_val.raw_revision.clone();
+                    let no_ev = fp.snap_val.no_evidence;
+                    let built_mask = fp.snap_val.built_mask;
+                    let stats = fp.snap_val.stats;
+                    let content = fp.rendered_content;
+                    let items = fp.trimmed_items;
+                    let sources = fp.trimmed_sources;
+                    let summaries = fp.summaries;
+
+                    batch_reqs.push(InstantOperationRequest {
+                        op: OperationStatus {
+                            op_id: fp.op_id,
+                            target_kind: TARGET_LITE_SEARCH.to_string(),
+                            target_id: fp.target_id,
+                            request_digest: fp.encoded_digest,
+                            ..Default::default()
+                        },
+                        enforce_target_lock: false,
+                        result_version: rev,
+                        settled_watermarks: None,
+                        build_result: Box::new(move |st| {
+                            let val = json!({
+                                "mode": "lexical-only",
+                                "content": content,
+                                "items": items,
+                                "searchItems": items,
+                                "citationSummaries": summaries,
+                                "sources": sources,
+                                "noEvidence": no_ev,
+                                "builtMask": built_mask,
+                                "stats": stats,
+                                "opId": st.op_id,
+                                "operation": st,
+                            });
+                            Ok(serde_json::to_string(&val)?)
+                        }),
+                    });
+                }
+
+                let batch_res = store.complete_operations_batch(batch_reqs);
+                if !finished_explicit_ids.is_empty() {
+                    let mut cg = user.lite_search_coalescer.lock();
+                    for id in &finished_explicit_ids {
+                        cg.in_flight_ops.remove(id);
+                    }
+                }
+                drop(wguard);
+
+                match batch_res {
+                    Ok(item_results) => {
+                        for (res_item, tx_opt) in item_results.into_iter().zip(tx_channels) {
+                            let resp = match res_item {
+                                Ok((st, _)) => {
+                                    write_raw_json(StatusCode::OK, st.result_json.into_bytes())
+                                }
+                                Err(e) => source_error("search", &WorkspaceError::Store(e)),
+                            };
+                            deliver(resp, tx_opt, &mut leader_resp);
+                        }
+                    }
+                    Err(e) => {
+                        let ws_err = WorkspaceError::Store(e);
+                        for tx_opt in tx_channels {
+                            deliver(source_error("search", &ws_err), tx_opt, &mut leader_resp);
+                        }
+                    }
+                }
+            } else {
+                if !finished_explicit_ids.is_empty() {
+                    let mut cg = user.lite_search_coalescer.lock();
+                    for id in &finished_explicit_ids {
+                        cg.in_flight_ops.remove(id);
+                    }
+                }
+                drop(wguard);
+            }
+
+            for (fb, tx_opt) in raced_fallbacks {
+                let resp = self.lite_search_sync(
+                    fb.owner,
+                    fb.query,
+                    fb.recent,
+                    fb.source_ids,
+                    fb.source_ids_present,
+                    fb.top_k,
+                    fb.max_chars,
+                    fb.op_id,
+                    fb.client_digest,
+                );
+                deliver(resp, tx_opt, &mut leader_resp);
+            }
+
+            let mut cg = user.lite_search_coalescer.lock();
+            if let Some(next_item) = cg.queue.pop_front() {
+                current = Some((next_item.prepared, Some(next_item.tx)));
+            } else {
+                cg.leader_active = false;
+                guard.active = false;
+                break;
+            }
+        }
+
+        leader_resp.unwrap_or_else(|| {
             source_error("search", &WorkspaceError::Other("lite search panicked".into()))
         })
     }

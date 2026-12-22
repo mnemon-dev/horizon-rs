@@ -126,22 +126,29 @@ impl Agent {
     ) -> Result<Vec<Evidence>, StoreError> {
         let ids: Vec<String> = records.iter().map(|r| r.reference.id.clone()).collect();
         let written = self.store.sequence(revision, &ids)?;
-        let position = |id: &str| -> i64 { written.get(id).copied().unwrap_or(i64::MAX) };
-        let mut out = records.to_vec();
-        out.sort_by(|x, y| {
-            let tx = record_time(&x.date);
-            let ty = record_time(&y.date);
-            match (tx, ty) {
+        let mut keyed: Vec<(Option<DateTime<Utc>>, i64, usize)> = records
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let t = record_time(&r.date);
+                let pos = written.get(&r.reference.id).copied().unwrap_or(i64::MAX);
+                (t, pos, idx)
+            })
+            .collect();
+        keyed.sort_by(|a, b| {
+            match (a.0, b.0) {
                 (Some(_), None) => return std::cmp::Ordering::Less,
                 (None, Some(_)) => return std::cmp::Ordering::Greater,
                 (Some(ax), Some(ay)) if ax != ay => return ax.cmp(&ay),
                 _ => {}
             }
-            position(&x.reference.id)
-                .cmp(&position(&y.reference.id))
-                .then_with(|| x.reference.id.cmp(&y.reference.id))
+            a.1.cmp(&b.1)
+                .then_with(|| records[a.2].reference.id.cmp(&records[b.2].reference.id))
         });
-        Ok(out)
+        Ok(keyed
+            .into_iter()
+            .map(|(_, _, idx)| records[idx].clone())
+            .collect())
     }
 
     pub fn order_records(

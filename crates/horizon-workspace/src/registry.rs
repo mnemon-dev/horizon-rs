@@ -2,20 +2,26 @@ use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use horizon_llm::CallContext;
 use horizon_store::{tenant_exists, views_exist, RuntimeHandle, Store};
 use horizon_view::{open_views, ViewResult, ViewStore};
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use crate::intel_bridge::Agent;
-use crate::stores::user_key;
+use crate::lite::{LiteSearchCoalescer, LiteWriteCoalescer};
+use crate::stores::{is_user_key, user_key};
+use crate::v1_records::ViewOwner;
 
 pub const ERR_CLOSING_MSG: &str = "server is shutting down";
 
 pub type OpenUserFn =
     Arc<dyn Fn(&Path) -> Result<(Arc<Store>, Arc<Agent>, RuntimeHandle), String> + Send + Sync>;
+
+pub(crate) type OpenUserOptFn = Arc<
+    dyn Fn(&Path) -> Result<(Arc<Store>, Arc<Agent>, Option<RuntimeHandle>), String> + Send + Sync,
+>;
 
 struct EntryReadyState {
     ready: bool,
@@ -30,15 +36,19 @@ struct EntryLifecycle {
 pub struct UserEntry {
     key: String,
     dir: PathBuf,
+    ready_pair: OnceLock<(Arc<Store>, Arc<Agent>)>,
     ready_mu: Mutex<EntryReadyState>,
     ready_cv: Condvar,
     stop_handle: Mutex<Option<RuntimeHandle>>,
     views: Mutex<Option<ViewStore>>,
     lifecycle: Mutex<EntryLifecycle>,
     closed: AtomicBool,
+    needs_op_recovery: AtomicBool,
     pub writes: Mutex<()>,
-    pub view_writes: Mutex<()>,
+    pub view_writes: RwLock<()>,
     pub waiting: AtomicI32,
+    pub lite_write_coalescer: Mutex<LiteWriteCoalescer>,
+    pub lite_search_coalescer: Mutex<LiteSearchCoalescer>,
 }
 
 impl UserEntry {
@@ -46,6 +56,7 @@ impl UserEntry {
         Arc::new(Self {
             key,
             dir,
+            ready_pair: OnceLock::new(),
             ready_mu: Mutex::new(EntryReadyState {
                 ready: false,
                 result: None,
@@ -58,9 +69,12 @@ impl UserEntry {
                 evicted: false,
             }),
             closed: AtomicBool::new(false),
+            needs_op_recovery: AtomicBool::new(false),
             writes: Mutex::new(()),
-            view_writes: Mutex::new(()),
+            view_writes: RwLock::new(()),
             waiting: AtomicI32::new(0),
+            lite_write_coalescer: Mutex::new(LiteWriteCoalescer::default()),
+            lite_search_coalescer: Mutex::new(LiteSearchCoalescer::default()),
         })
     }
 
@@ -72,7 +86,11 @@ impl UserEntry {
         &self.dir
     }
 
+    #[inline]
     pub fn store(&self) -> Arc<Store> {
+        if let Some((st, _)) = self.ready_pair.get() {
+            return Arc::clone(st);
+        }
         let g = self.ready_mu.lock();
         g.result
             .as_ref()
@@ -81,13 +99,37 @@ impl UserEntry {
             .expect("UserEntry::store called on ready entry")
     }
 
+    #[inline]
     pub fn agent(&self) -> Arc<Agent> {
+        if let Some((_, ag)) = self.ready_pair.get() {
+            return Arc::clone(ag);
+        }
         let g = self.ready_mu.lock();
         g.result
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .map(|(_, ag)| Arc::clone(ag))
             .expect("UserEntry::agent called on ready entry")
+    }
+
+    #[inline]
+    pub fn mark_needs_op_recovery(&self) {
+        self.needs_op_recovery.store(true, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub fn has_pending_op_recovery(&self) -> bool {
+        self.needs_op_recovery.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn take_needs_op_recovery(&self) -> bool {
+        self.needs_op_recovery.swap(false, Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub fn peek_open_views(&self) -> Option<ViewStore> {
+        self.views.lock().clone()
     }
 
     pub fn lock_writes(&self) -> MutexGuard<'_, ()> {
@@ -163,12 +205,27 @@ struct RegistryInner {
 pub struct Registry {
     root: PathBuf,
     limit: usize,
-    open_user: OpenUserFn,
+    open_user: OpenUserOptFn,
     mu: Mutex<RegistryInner>,
 }
 
 impl Registry {
     pub fn new(root: PathBuf, limit: usize, open_user: OpenUserFn) -> Arc<Self> {
+        Self::new_optional_runtime(
+            root,
+            limit,
+            Arc::new(move |dir| {
+                let (st, ag, stop) = open_user(dir)?;
+                Ok((st, ag, Some(stop)))
+            }),
+        )
+    }
+
+    pub(crate) fn new_optional_runtime(
+        root: PathBuf,
+        limit: usize,
+        open_user: OpenUserOptFn,
+    ) -> Arc<Self> {
         Arc::new(Self {
             root,
             limit: limit.max(1),
@@ -194,13 +251,67 @@ impl Registry {
         self.acquire_key(ctx, &user_key(user_id), create)
     }
 
+    pub fn try_acquire_ready_key(self: &Arc<Self>, key: &str) -> Option<UserHold> {
+        let mut g = self.mu.lock();
+        if g.closing {
+            return None;
+        }
+        let existing = g.entries.get(key)?;
+        if existing.ready_pair.get().is_none() {
+            return None;
+        }
+        let entry = Arc::clone(existing);
+        entry.lifecycle.lock().refs += 1;
+        Self::touch_lru(&mut g.lru, key);
+        Some(UserHold::new(Arc::clone(self), entry))
+    }
+
+    pub fn try_acquire_ready_owner(
+        self: &Arc<Self>,
+        admin: bool,
+        owner: &ViewOwner,
+    ) -> Option<UserHold> {
+        if !owner.key.is_empty() {
+            if !admin || !is_user_key(&owner.key) || !owner.user_id.is_empty() {
+                return None;
+            }
+            return self.try_acquire_ready_key(&owner.key);
+        }
+        let uid = owner.user_id.trim();
+        if uid.is_empty() || owner.user_id.len() > 512 {
+            return None;
+        }
+        self.try_acquire_ready_key(&user_key(&owner.user_id))
+    }
+
     pub fn acquire_key(
         &self,
         ctx: &CallContext,
         key: &str,
         create: bool,
     ) -> Result<Option<Arc<UserEntry>>, String> {
-        if !create && !self.cached(key) && !tenant_exists(self.dir(key)) {
+        {
+            let mut g = self.mu.lock();
+            if g.closing {
+                return Err(ERR_CLOSING_MSG.to_string());
+            }
+            if let Some(existing) = g.entries.get(key) {
+                let entry = Arc::clone(existing);
+                entry.lifecycle.lock().refs += 1;
+                Self::touch_lru(&mut g.lru, key);
+                drop(g);
+                if entry.ready_pair.get().is_some() {
+                    return Ok(Some(entry));
+                }
+                if let Err(e) = entry.wait_ready(ctx) {
+                    self.release(&entry);
+                    return Err(e);
+                }
+                return Ok(Some(entry));
+            }
+        }
+
+        if !create && !tenant_exists(self.dir(key)) {
             return Ok(None);
         }
 
@@ -226,6 +337,9 @@ impl Registry {
         close_entries(victims);
 
         if !is_leader {
+            if entry.ready_pair.get().is_some() {
+                return Ok(Some(entry));
+            }
             if let Err(e) = entry.wait_ready(ctx) {
                 self.release(&entry);
                 return Err(e);
@@ -236,7 +350,8 @@ impl Registry {
         let open_res = self.open_key(key);
         let err_opt = match open_res {
             Ok((store, agent, stop)) => {
-                *entry.stop_handle.lock() = Some(stop);
+                *entry.stop_handle.lock() = stop;
+                let _ = entry.ready_pair.set((Arc::clone(&store), Arc::clone(&agent)));
                 let mut rg = entry.ready_mu.lock();
                 rg.result = Some(Ok((store, agent)));
                 rg.ready = true;
@@ -263,7 +378,10 @@ impl Registry {
         Ok(Some(entry))
     }
 
-    fn open_key(&self, key: &str) -> Result<(Arc<Store>, Arc<Agent>, RuntimeHandle), String> {
+    fn open_key(
+        &self,
+        key: &str,
+    ) -> Result<(Arc<Store>, Arc<Agent>, Option<RuntimeHandle>), String> {
         let dir = self.dir(key);
         match catch_unwind(AssertUnwindSafe(|| (self.open_user)(&dir))) {
             Ok(res) => res,
@@ -298,8 +416,14 @@ impl Registry {
     }
 
     fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
+        if lru.front().is_some_and(|k| k == key) {
+            return;
+        }
         if let Some(pos) = lru.iter().position(|k| k == key) {
-            lru.remove(pos);
+            if let Some(existing) = lru.remove(pos) {
+                lru.push_front(existing);
+                return;
+            }
         }
         lru.push_front(key.to_string());
     }

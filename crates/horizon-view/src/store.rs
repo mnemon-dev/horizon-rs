@@ -89,6 +89,13 @@ impl std::ops::Deref for ViewReadConn<'_> {
     }
 }
 
+pub(crate) struct CachedDecodedView {
+    pub token: String,
+    pub raw: Box<[u8]>,
+    pub state: Arc<ViewState>,
+    pub items_version: String,
+}
+
 #[derive(Clone)]
 pub struct ViewStore {
     pub(crate) db: Arc<DbSlot>,
@@ -97,6 +104,7 @@ pub struct ViewStore {
     pub(crate) directory: PathBuf,
     pub(crate) readonly: bool,
     pub(crate) borrowed: bool,
+    pub(crate) cache: Arc<std::sync::Mutex<HashMap<String, CachedDecodedView>>>,
 }
 
 pub fn valid_scope_fields(scope: &Scope) -> bool {
@@ -261,6 +269,7 @@ pub fn open_views(
             directory: dir.to_path_buf(),
             readonly: ro,
             borrowed: true,
+            cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
     }
     let path = dir.join(VIEWS_DB_NAME);
@@ -283,6 +292,7 @@ pub fn open_views(
         directory: dir.to_path_buf(),
         readonly: true,
         borrowed: false,
+        cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
     })
 }
 
@@ -330,35 +340,112 @@ impl ViewStore {
         Ok(ViewReadConn::Locked(self.db.lock_conn()?))
     }
 
-    pub(crate) fn load_raw(&self, id: &str) -> ViewResult<(ViewState, String)> {
-        let row: Option<(String, String)> = {
+    pub(crate) fn load_raw_arc(&self, id: &str) -> ViewResult<(Arc<ViewState>, String, String)> {
+        let lookup = {
             let conn = self.read_conn()?;
-            conn.query_row(
-                "SELECT token, payload FROM views WHERE id=?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
+            let mut stmt =
+                conn.prepare_cached("SELECT token, payload FROM views WHERE id=?1")?;
+            let res = stmt
+                .query_row(params![id], |r| {
+                    let tok_ref = r.get_ref(0)?.as_str()?;
+                    let raw_bytes = match r.get_ref(1)? {
+                        rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => b,
+                        other => {
+                            return Err(rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                other.data_type(),
+                                Box::new(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "views payload must be text or blob",
+                                )),
+                            ))
+                        }
+                    };
+                    if let Ok(guard) = self.cache.lock() {
+                        if let Some(hit) = guard.get(id) {
+                            if hit.token == tok_ref && hit.raw.as_ref() == raw_bytes {
+                                return Ok((
+                                    Some((
+                                        Arc::clone(&hit.state),
+                                        hit.token.clone(),
+                                        hit.items_version.clone(),
+                                    )),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    let raw_str = std::str::from_utf8(raw_bytes).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    Ok((None, Some((tok_ref.to_string(), raw_str.to_string()))))
+                })
+                .optional()?;
+            res
         };
-        let Some((token, payload)) = row else {
+        let Some((hit_opt, miss_opt)) = lookup else {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.remove(id);
+            }
             return Err(ViewError::NotFound);
         };
+        if let Some(hit) = hit_opt {
+            return Ok(hit);
+        }
+        let (token, payload) = miss_opt.expect("miss tuple present");
         let state = decode_stored_view(id, &token, &payload)?;
-        Ok((state, token))
+        let items_version = state
+            .search
+            .as_ref()
+            .map(|sr| view_handle("search", &sr.items))
+            .unwrap_or_default();
+        let arc_state = Arc::new(state);
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.insert(
+                id.to_string(),
+                CachedDecodedView {
+                    token: token.clone(),
+                    raw: payload.into_bytes().into_boxed_slice(),
+                    state: Arc::clone(&arc_state),
+                    items_version: items_version.clone(),
+                },
+            );
+        }
+        Ok((arc_state, token, items_version))
+    }
+
+    pub(crate) fn load_arc(
+        &self,
+        id: &str,
+        scope: &Scope,
+    ) -> ViewResult<(Arc<ViewState>, String, String)> {
+        let (state, token, items_version) = self.load_raw_arc(id)?;
+        check_caller_scope_auth(&state.spec.scope, scope, true)?;
+        Ok((state, token, items_version))
+    }
+
+    pub(crate) fn load_raw(&self, id: &str) -> ViewResult<(ViewState, String)> {
+        let (arc_state, token, _) = self.load_raw_arc(id)?;
+        let owned = Arc::try_unwrap(arc_state).unwrap_or_else(|a| (*a).clone());
+        Ok((owned, token))
     }
 
     pub(crate) fn load(&self, id: &str, scope: &Scope) -> ViewResult<(ViewState, String)> {
-        let (state, token) = self.load_raw(id)?;
-        check_caller_scope_auth(&state.spec.scope, scope, true)?;
-        Ok((state, token))
+        let (arc_state, token, _) = self.load_arc(id, scope)?;
+        let owned = Arc::try_unwrap(arc_state).unwrap_or_else(|a| (*a).clone());
+        Ok((owned, token))
     }
 
     pub fn lookup_spec(&self, id: &str) -> ViewResult<Option<(ViewSpec, String)>> {
         if !horizon_safety::view_string(id, 128) {
             return Err(ViewError::Invalid);
         }
-        match self.load_raw(id) {
-            Ok((state, token)) => Ok(Some((state.spec, token))),
+        match self.load_raw_arc(id) {
+            Ok((state, token, _)) => Ok(Some((state.spec.clone(), token))),
             Err(ViewError::NotFound) => Ok(None),
             Err(e) => Err(e),
         }
@@ -376,15 +463,15 @@ impl ViewStore {
         let sk = scope_key(s.spec.scope.clone());
         let conn = self.db.lock_conn()?;
         let n = if previous.is_empty() {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT OR IGNORE INTO views(id,scope,token,payload) VALUES(?1,?2,?3,?4)",
-                params![s.spec.id, sk, token, payload],
             )?
+            .execute(params![s.spec.id, sk, token, payload])?
         } else {
-            conn.execute(
+            conn.prepare_cached(
                 "UPDATE views SET scope=?1,token=?2,payload=?3 WHERE id=?4 AND token=?5",
-                params![sk, token, payload, s.spec.id, previous],
             )?
+            .execute(params![sk, token, payload, s.spec.id, previous])?
         };
         if n != 1 {
             return Err(ViewError::Conflict);
@@ -423,15 +510,15 @@ impl ViewStore {
             let mut conn = self.db.lock_conn()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let n = if previous.is_empty() {
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT OR IGNORE INTO views(id,scope,token,payload) VALUES(?1,?2,?3,?4)",
-                    params![s.spec.id, sk, token, payload],
                 )?
+                .execute(params![s.spec.id, sk, token, payload])?
             } else {
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE views SET scope=?1,token=?2,payload=?3 WHERE id=?4 AND token=?5",
-                    params![sk, token, payload, s.spec.id, previous],
                 )?
+                .execute(params![sk, token, payload, s.spec.id, previous])?
             };
             if n != 1 {
                 return Err(ViewError::Conflict);
@@ -501,7 +588,7 @@ impl ViewStore {
         {
             let conn = self.read_conn()?;
             if filter_by_context_scope {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, token, payload FROM views WHERE id>?1 ORDER BY id",
                 )?;
                 let mut rows = stmt.query(params![req.after])?;
@@ -519,7 +606,7 @@ impl ViewStore {
                     }
                 }
             } else if req.all_scopes {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, token, payload FROM views WHERE id>?1 ORDER BY id LIMIT ?2",
                 )?;
                 let mut rows = stmt.query(params![req.after, (limit + 1) as i64])?;
@@ -532,7 +619,7 @@ impl ViewStore {
                 }
             } else {
                 let target_sk = scope_key(req.scope.clone());
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, token, payload FROM views WHERE scope=?1 AND id>?2 ORDER BY id LIMIT ?3",
                 )?;
                 let mut rows = stmt.query(params![target_sk, req.after, (limit + 1) as i64])?;
@@ -885,7 +972,7 @@ impl ViewStore {
         scope_key_str: &str,
     ) -> ViewResult<Vec<ViewVersionRecord>> {
         let conn = self.read_conn()?;
-        let mut stmt = match conn.prepare(
+        let mut stmt = match conn.prepare_cached(
             "SELECT view_id, scope, generation, result_version, raw_revision, spec_version,
                     spec_json, snapshot_json, dependency_manifest_json, retained, published_op_id, created_at
              FROM view_versions WHERE view_id = ?1 AND (?2 = '' OR scope = ?2) ORDER BY generation DESC",
@@ -911,25 +998,26 @@ impl ViewStore {
             return None;
         }
         let conn = self.read_conn().ok()?;
-        let row = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT op_id, state, result_version, settled_watermarks_json, error, updated_at
                  FROM operations
                  WHERE target_kind = ?1 AND target_id = ?2
                  ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                params![target_kind, target_id],
-                |r| {
-                    let wm_json: String = r.get(3)?;
-                    Ok(OperationSummary {
-                        op_id: r.get(0)?,
-                        state: r.get(1)?,
-                        result_version: r.get(2)?,
-                        settled_watermarks: parse_settled_watermarks(&wm_json),
-                        error: r.get(4)?,
-                        updated_at: r.get(5)?,
-                    })
-                },
             )
+            .ok()?;
+        let row = stmt
+            .query_row(params![target_kind, target_id], |r| {
+                let wm_json: String = r.get(3)?;
+                Ok(OperationSummary {
+                    op_id: r.get(0)?,
+                    state: r.get(1)?,
+                    result_version: r.get(2)?,
+                    settled_watermarks: parse_settled_watermarks(&wm_json),
+                    error: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
             .ok()?;
         let _ = JsonValue::Null;
         Some(row)
@@ -943,7 +1031,7 @@ impl ViewStore {
         let Ok(conn) = self.read_conn() else {
             return out;
         };
-        let Ok(mut stmt) = conn.prepare(
+        let Ok(mut stmt) = conn.prepare_cached(
             "SELECT target_id, op_id, state, result_version, settled_watermarks_json, error, updated_at
              FROM operations
              WHERE target_kind = ?1

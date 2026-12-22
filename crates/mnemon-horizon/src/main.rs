@@ -2,12 +2,11 @@ use std::io::Write;
 use std::sync::Arc;
 
 use mnemon_horizon::{
-    default_build_version, execute_command_async, CancelToken, ProcessHooks,
+    default_build_version, execute_command_blocking, CancelToken, ProcessHooks,
 };
 use parking_lot::Mutex;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let version = default_build_version();
     let cancel = CancelToken::new();
@@ -18,7 +17,7 @@ async fn main() {
     let log_sink = Arc::new(Mutex::new(sink));
     let mut stdout = std::io::stdout();
 
-    if let Err(err) = execute_command_async(
+    if let Err(err) = execute_command_blocking(
         cancel,
         &raw_args,
         std::io::stdin(),
@@ -26,9 +25,7 @@ async fn main() {
         log_sink,
         &version,
         hooks,
-    )
-    .await
-    {
+    ) {
         if !err.is_empty() {
             eprintln!("{err}");
         }

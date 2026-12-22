@@ -194,6 +194,25 @@ impl Server {
         {
             timeout = timeout.max(self.search_timeout);
         }
+        let is_read_only_view_op = !create
+            && (path.ends_with("/read")
+                || path.ends_with("/list")
+                || path.ends_with("/versions")
+                || path == "/views"
+                || path == "/v1/views"
+                || path == "/v1/admin/views");
+        if is_read_only_view_op {
+            if let Some(user) = self.users.try_acquire_ready_owner(admin, &owner) {
+                if let Some(views) = user.peek_open_views() {
+                    let (ctx, _cancel) = CallContext::background().with_timeout(timeout);
+                    return match call(&ctx, &views, &user.entry) {
+                        Ok(ViewCallOutput::Raw(raw)) => write_raw_json(StatusCode::OK, raw),
+                        Ok(ViewCallOutput::Value(val)) => write_json(StatusCode::OK, &val),
+                        Err(e) => view_error(&e),
+                    };
+                }
+            }
+        }
         let me = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let (ctx, _cancel) = CallContext::background().with_timeout(timeout);
@@ -318,7 +337,7 @@ impl Server {
                         ROUTE_OTHER,
                         me.search_gate.as_ref(),
                     )?;
-                    let _vwguard = user.view_writes.lock();
+                    let _vwguard = user.view_writes.write();
                     let mut build_err: Option<WorkspaceError> = None;
                     let rv = v.register_search(reg_req, |spec| {
                         match me.build_search_snapshot(ctx, user, spec, &[]) {
@@ -387,7 +406,7 @@ impl Server {
             return self
                 .with_views_output(admin, &path, owner, true, false, move |_ctx, v, user| {
                     let _wguard = user.lock_writes();
-                    let _vwguard = user.view_writes.lock();
+                    let _vwguard = user.view_writes.write();
                     let out = v.register_definition(reg_req)?;
                     Ok(ViewCallOutput::Value(
                         serde_json::to_value(out).unwrap_or(JsonValue::Null),
@@ -695,7 +714,7 @@ impl Server {
             })),
             around_complete: Some(Box::new(move |commit_fn| {
                 let _wguard = user_for_around.lock_writes();
-                let _vwguard = user_for_around.view_writes.lock();
+                let _vwguard = user_for_around.view_writes.write();
                 if let Some(ref sv) = *staged_for_around.lock() {
                     if !sv.already_committed && !me_around.aml_compat {
                         let mask_on = me_around.current_safety_mask();
@@ -1050,7 +1069,7 @@ impl Server {
             expected_revision: parsed.expected_revision,
         };
         self.with_views(admin, &path, owner, false, false, move |_ctx, v, user| {
-            let _vwguard = user.view_writes.lock();
+            let _vwguard = user.view_writes.write();
             v.delete(del_req)?;
             Ok(json!({ "deleted": true }))
         })
@@ -1151,7 +1170,7 @@ impl Server {
             expected_revision: parsed.expected_revision,
         };
         self.with_views(admin, &path, owner, false, false, move |_ctx, v, user| {
-            let _vwguard = user.view_writes.lock();
+            let _vwguard = user.view_writes.write();
             v.delete(del_req)?;
             Ok(json!({ "deleted": true }))
         })

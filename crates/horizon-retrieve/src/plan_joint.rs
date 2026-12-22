@@ -8,7 +8,7 @@ use horizon_consolidate::{go_escape_json_html, parse_timeline_reply, BM25Index};
 use horizon_safety::{author_excerpt, js_len, js_slice};
 use horizon_store::{visible_references, IndexItem, Reference};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn de_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
@@ -204,6 +204,7 @@ impl SimpleRun {
         if flow {
             p.ages = source_write_ages(&heads);
         }
+        let mut fresh_set = HashSet::new();
         for h in &heads {
             let src_ver = state
                 .source_processed
@@ -211,11 +212,13 @@ impl SimpleRun {
                 .map(|sp| sp.version)
                 .unwrap_or(0);
             if h.version > state.watermark || (!h.source_id.is_empty() && src_ver != h.version) {
-                p.fresh.push(h.id.clone());
+                if fresh_set.insert(h.id.clone()) {
+                    p.fresh.push(h.id.clone());
+                }
             }
         }
         for x in &state.pending {
-            if allowed.get(&x.id).copied().unwrap_or(false) && !p.fresh.contains(&x.id) {
+            if allowed.get(&x.id).copied().unwrap_or(false) && fresh_set.insert(x.id.clone()) {
                 p.fresh.push(x.id.clone());
             }
         }

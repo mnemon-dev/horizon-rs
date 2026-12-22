@@ -242,14 +242,18 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,kind TEXT NOT NULL,reque
             .as_mut()
             .ok_or_else(|| LlmError::plain("sql: database is closed"))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO accounts(kind,cap) VALUES(?1,?2) ON CONFLICT(kind) DO UPDATE SET cap=excluded.cap",
-            params![kind, cap],
-        )?;
-        let rows = tx.execute(
-            "UPDATE accounts SET held=held+?1 WHERE kind=?2 AND spent+held+?3<=cap*?4",
-            params![reservation, kind, reservation, share],
-        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO accounts(kind,cap) VALUES(?1,?2) ON CONFLICT(kind) DO UPDATE SET cap=excluded.cap",
+            )?;
+            stmt.execute(params![kind, cap])?;
+        }
+        let rows = {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE accounts SET held=held+?1 WHERE kind=?2 AND spent+held+?3<=cap*?4",
+            )?;
+            stmt.execute(params![reservation, kind, reservation, share])?
+        };
         if rows != 1 {
             return Err(refusal_error(&tx, kind, reservation, share));
         }
@@ -265,10 +269,19 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,kind TEXT NOT NULL,reque
             };
 
         let id = Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO attempts(id,kind,request_hash,reserved,estimate,estimate_tokens) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![id, kind, hash, reservation, estimate_cost, estimate_tokens],
-        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO attempts(id,kind,request_hash,reserved,estimate,estimate_tokens) VALUES(?1,?2,?3,?4,?5,?6)",
+            )?;
+            stmt.execute(params![
+                id,
+                kind,
+                hash,
+                reservation,
+                estimate_cost,
+                estimate_tokens
+            ])?;
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -287,32 +300,37 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,kind TEXT NOT NULL,reque
             .as_mut()
             .ok_or_else(|| LlmError::plain("sql: database is closed"))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (kind, held): (String, f64) = tx.query_row(
-            "SELECT kind,reserved FROM attempts WHERE id=?1 AND actual IS NULL",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (kind, held): (String, f64) = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT kind,reserved FROM attempts WHERE id=?1 AND actual IS NULL",
+            )?;
+            stmt.query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        };
 
         let cost = usage.usd + usage.cny;
         if cost < 0.0 || (cost > held && kind != "openai") || usage.input_tokens < 1 {
             return Err(LlmError::invalid_metering());
         }
-        let n = tx.execute(
-            "UPDATE attempts SET actual=?1,input_tokens=?2,output_tokens=?3 WHERE id=?4 AND actual IS NULL",
-            params![
+        let n = {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE attempts SET actual=?1,input_tokens=?2,output_tokens=?3 WHERE id=?4 AND actual IS NULL",
+            )?;
+            stmt.execute(params![
                 cost,
                 usage.input_tokens as i64,
                 usage.output_tokens as i64,
                 id
-            ],
-        )?;
+            ])?
+        };
         if n != 1 {
             return Err(LlmError::plain("model settlement changed concurrently"));
         }
-        tx.execute(
-            "UPDATE accounts SET held=held-?1,spent=spent+?2 WHERE kind=?3",
-            params![held, cost, kind],
-        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE accounts SET held=held-?1,spent=spent+?2 WHERE kind=?3",
+            )?;
+            stmt.execute(params![held, cost, kind])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -326,19 +344,23 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,kind TEXT NOT NULL,reque
             .as_mut()
             .ok_or_else(|| LlmError::plain("sql: database is closed"))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (kind, held): (String, f64) = tx.query_row(
-            "SELECT kind,reserved FROM attempts WHERE id=?1 AND actual IS NULL",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        tx.execute(
-            "UPDATE attempts SET actual=0,input_tokens=0,output_tokens=0 WHERE id=?1 AND actual IS NULL",
-            params![id],
-        )?;
-        tx.execute(
-            "UPDATE accounts SET held=held-?1 WHERE kind=?2",
-            params![held, kind],
-        )?;
+        let (kind, held): (String, f64) = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT kind,reserved FROM attempts WHERE id=?1 AND actual IS NULL",
+            )?;
+            stmt.query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        };
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE attempts SET actual=0,input_tokens=0,output_tokens=0 WHERE id=?1 AND actual IS NULL",
+            )?;
+            stmt.execute(params![id])?;
+        }
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE accounts SET held=held-?1 WHERE kind=?2")?;
+            stmt.execute(params![held, kind])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -362,7 +384,7 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,kind TEXT NOT NULL,reque
         }
 
         let holds: Vec<HoldRow> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id,kind,reserved,estimate,estimate_tokens FROM attempts WHERE actual IS NULL ORDER BY kind,rowid",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -382,41 +404,44 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,kind TEXT NOT NULL,reque
         };
 
         let mut settled: Vec<HeldSettled> = Vec::new();
-        for h in holds {
-            let cost = match h.estimate {
-                Some(est) => est.max(0.0).min(h.reserved),
-                None => h.reserved,
-            };
-            let tokens = match h.tokens {
-                Some(t) => t.max(1),
-                None => 1,
-            };
-            tx.execute(
+        {
+            let mut upd_attempt = tx.prepare_cached(
                 "UPDATE attempts SET actual=?1,input_tokens=?2,output_tokens=0 WHERE id=?3 AND actual IS NULL",
-                params![cost, tokens, h.id],
             )?;
-            tx.execute(
-                "UPDATE accounts SET spent=spent+?1 WHERE kind=?2",
-                params![cost, h.kind],
-            )?;
-            if settled.last().map(|s| s.kind.as_str()) != Some(h.kind.as_str()) {
-                settled.push(HeldSettled {
-                    kind: h.kind.clone(),
-                    holds: 0,
-                    held: 0.0,
-                    settled: 0.0,
-                });
+            let mut upd_account =
+                tx.prepare_cached("UPDATE accounts SET spent=spent+?1 WHERE kind=?2")?;
+            for h in holds {
+                let cost = match h.estimate {
+                    Some(est) => est.max(0.0).min(h.reserved),
+                    None => h.reserved,
+                };
+                let tokens = match h.tokens {
+                    Some(t) => t.max(1),
+                    None => 1,
+                };
+                upd_attempt.execute(params![cost, tokens, h.id])?;
+                upd_account.execute(params![cost, h.kind])?;
+                if settled.last().map(|s| s.kind.as_str()) != Some(h.kind.as_str()) {
+                    settled.push(HeldSettled {
+                        kind: h.kind.clone(),
+                        holds: 0,
+                        held: 0.0,
+                        settled: 0.0,
+                    });
+                }
+                let acc = settled.last_mut().unwrap();
+                acc.holds += 1;
+                acc.held += h.reserved;
+                acc.settled += cost;
             }
-            let acc = settled.last_mut().unwrap();
-            acc.holds += 1;
-            acc.held += h.reserved;
-            acc.settled += cost;
         }
 
-        tx.execute(
-            "UPDATE accounts SET held=(SELECT COALESCE(SUM(reserved),0) FROM attempts WHERE attempts.kind=accounts.kind AND actual IS NULL)",
-            [],
-        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE accounts SET held=(SELECT COALESCE(SUM(reserved),0) FROM attempts WHERE attempts.kind=accounts.kind AND actual IS NULL)",
+            )?;
+            stmt.execute([])?;
+        }
         tx.commit()?;
         Ok(settled)
     }
@@ -430,7 +455,8 @@ CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY,kind TEXT NOT NULL,reque
             .as_ref()
             .ok_or_else(|| LlmError::plain("sql: database is closed"))?;
         let caps = self.caps.read().clone();
-        let mut stmt = conn.prepare("SELECT kind,spent,held FROM accounts ORDER BY kind")?;
+        let mut stmt =
+            conn.prepare_cached("SELECT kind,spent,held FROM accounts ORDER BY kind")?;
         let rows = stmt.query_map([], |row| {
             let kind: String = row.get(0)?;
             let spent: f64 = row.get(1)?;
@@ -591,14 +617,14 @@ fn refusal_error(
         return LlmError::budget_cap();
     }
     let fits: Option<bool> = tx
-        .query_row(
-            "SELECT spent+held+?1<=cap FROM accounts WHERE kind=?2",
-            params![reservation, kind],
-            |row| row.get(0),
-        )
-        .optional()
+        .prepare_cached("SELECT spent+held+?1<=cap FROM accounts WHERE kind=?2")
         .ok()
-        .flatten();
+        .and_then(|mut stmt| {
+            stmt.query_row(params![reservation, kind], |row| row.get(0))
+                .optional()
+                .ok()
+                .flatten()
+        });
     if fits == Some(true) {
         LlmError::background_reserve()
     } else {

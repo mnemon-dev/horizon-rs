@@ -788,3 +788,301 @@ async fn test_maintain_succeeds_beyond_160k_unconsolidated_source_backlog() {
 
     srv.close().await.expect("close");
 }
+
+#[tokio::test]
+async fn concurrent_v1_write_search_compose_read_and_idempotency_replay() {
+    let tmp = TempDir::new();
+    let data_root = tmp.path.join("data");
+    fs::create_dir_all(&data_root).expect("mkdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&data_root, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    }
+
+    let owner_key = "concurrent-fastpath-admin-secret";
+    let mut mem_cfg = default_memory_config();
+    mem_cfg.allow_model_free = true;
+    let srv = Server::new(ServerConfig {
+        data_root,
+        memory_config: mem_cfg,
+        auth_key: owner_key.to_string(),
+        admin_token: "admin-token-at-least-thirty-two-bytes-long".to_string(),
+        consolidation: ConsolidationMode::Off,
+        silent_logs: true,
+        models_builder: None,
+        ..ServerConfig::default()
+    })
+    .expect("Server::new");
+
+    let mut r = axum::Router::new();
+    r = srv.mount_health_routes(r);
+    r = srv.register_primitive_routes(r);
+    r = srv.register_operation_routes(r, "/v1/operations", false);
+    let router = srv.wrap_router(r);
+
+    // Warm tenant and seed record for /v1/maintain + /v1/compose
+    let seed_text = "seed document for concurrent coalesced write and search fast paths";
+    let (st_seed, seed_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/write",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u-conc",
+            "sourceId": "notes",
+            "record": {
+                "id": "doc-seed",
+                "role": "assistant",
+                "content": seed_text,
+                "position": {"session": "s-conc", "ordinal": 1}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_seed, StatusCode::OK, "seed write: {seed_body}");
+    let seed_chunk_id = seed_body["record"]["chunks"][0]["id"]
+        .as_str()
+        .expect("seed chunk id")
+        .to_string();
+
+    // 1. 8-way concurrent POST /v1/write (4 with explicit opId, 4 without opId)
+    let mut write_handles = Vec::with_capacity(8);
+    for idx in 0..8usize {
+        let r = router.clone();
+        write_handles.push(tokio::spawn(async move {
+            let mut body = json!({
+                "userId": "u-conc",
+                "sourceId": "notes",
+                "record": {
+                    "id": format!("doc-c-{idx}"),
+                    "role": "assistant",
+                    "content": format!("concurrent batch record alpha_{idx} shared_term_omega"),
+                    "position": {"session": "s-conc", "ordinal": idx + 2}
+                }
+            });
+            if idx < 4 {
+                body["opId"] = json!(format!("op-write-c-{idx}"));
+            }
+            send_json(&r, Method::POST, "/v1/write", Some(owner_key), Some(body)).await
+        }));
+    }
+    for (idx, h) in write_handles.into_iter().enumerate() {
+        let (st, body) = h.await.expect("write task");
+        assert_eq!(st, StatusCode::OK, "concurrent write {idx} failed: {body}");
+        assert_eq!(body["record"]["id"], format!("doc-c-{idx}"));
+    }
+
+    // Verify receipt replay & digest mismatch on explicit write opIds
+    let (st_rep, rep_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/write",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u-conc",
+            "sourceId": "notes",
+            "opId": "op-write-c-0",
+            "record": {
+                "id": "doc-c-0",
+                "role": "assistant",
+                "content": "concurrent batch record alpha_0 shared_term_omega",
+                "position": {"session": "s-conc", "ordinal": 2}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_rep, StatusCode::OK, "write replay failed: {rep_body}");
+    assert_eq!(rep_body["opId"], "op-write-c-0");
+
+    let (st_conflict, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/write",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u-conc",
+            "sourceId": "notes",
+            "opId": "op-write-c-0",
+            "record": {
+                "id": "doc-c-0",
+                "role": "assistant",
+                "content": "MUTATED CONTENT MUST CONFLICT",
+                "position": {"session": "s-conc", "ordinal": 2}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+
+    // 2. 8-way concurrent POST /v1/search (4 with explicit opId, 4 without opId)
+    let mut search_handles = Vec::with_capacity(8);
+    for idx in 0..8usize {
+        let r = router.clone();
+        search_handles.push(tokio::spawn(async move {
+            let mut body = json!({
+                "userId": "u-conc",
+                "sourceIds": ["notes"],
+                "query": format!("alpha_{idx} shared_term_omega"),
+                "topK": 5
+            });
+            if idx < 4 {
+                body["opId"] = json!(format!("op-search-c-{idx}"));
+            }
+            send_json(&r, Method::POST, "/v1/search", Some(owner_key), Some(body)).await
+        }));
+    }
+    let mut search_op_ids = Vec::with_capacity(8);
+    for (idx, h) in search_handles.into_iter().enumerate() {
+        let (st, body) = h.await.expect("search task");
+        assert_eq!(st, StatusCode::OK, "concurrent search {idx} failed: {body}");
+        assert_eq!(body["mode"], "lexical-only");
+        assert_eq!(body["noEvidence"], false);
+        let got_op = body["opId"].as_str().expect("opId").to_string();
+        if idx < 4 {
+            assert_eq!(got_op, format!("op-search-c-{idx}"));
+        }
+        search_op_ids.push(got_op);
+    }
+
+    // Verify all 8 search operations are durable & pass deliverable verification via GET /v1/operations/{opId}
+    for op_id in &search_op_ids {
+        let (st_op, op_body) = send_json(
+            &router,
+            Method::GET,
+            &format!("/v1/operations/{op_id}?userId=u-conc&includeResult=true"),
+            Some(owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(st_op, StatusCode::OK, "GET operation {op_id} failed: {op_body}");
+        assert_eq!(op_body["state"], "succeeded");
+    }
+
+    // Verify explicit search opId replay & conflict
+    let (st_srep, srep_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/search",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u-conc",
+            "sourceIds": ["notes"],
+            "opId": "op-search-c-1",
+            "query": "alpha_1 shared_term_omega",
+            "topK": 5
+        })),
+    )
+    .await;
+    assert_eq!(st_srep, StatusCode::OK, "search replay failed: {srep_body}");
+    assert_eq!(srep_body["opId"], "op-search-c-1");
+
+    let (st_sconf, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/search",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u-conc",
+            "sourceIds": ["notes"],
+            "opId": "op-search-c-1",
+            "query": "DIFFERENT QUERY MUST CONFLICT",
+            "topK": 5
+        })),
+    )
+    .await;
+    assert_eq!(st_sconf, StatusCode::CONFLICT);
+
+    // 3. Atomic /v1/maintain + /v1/compose, then 8-way concurrent zero-hop compose read + resolve
+    use sha2::{Digest, Sha256};
+    let seed_hash_full = hex::encode(Sha256::digest(seed_text.as_bytes()));
+    let seed_hash_32 = seed_hash_full[..32].to_string();
+    let (st_maint, maint_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/maintain",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u-conc",
+            "opId": "op-maint-conc-1",
+            "plan": {
+                "evidence": [{
+                    "source": "notes",
+                    "document": "doc-seed",
+                    "hash": seed_hash_full,
+                    "start": 0,
+                    "end": seed_text.len()
+                }],
+                "changes": [{
+                    "kind": "event",
+                    "thread": "new:1",
+                    "title": "Concurrent Fast Path Verification",
+                    "text": "Coalesced write and search fast paths verified.",
+                    "evidence": [0]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_maint, StatusCode::OK, "maintain failed: {maint_body}");
+    let hz_thread_id = format!(
+        "{}:T1",
+        horizon_store::scope_key(horizon_store::Scope::default())
+    );
+
+    let (st_comp, comp_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/compose",
+        Some(owner_key),
+        Some(json!({
+            "userId": "u-conc",
+            "action": "compose",
+            "id": "question-conc",
+            "task": "Are fast paths verified?",
+            "evidence": [{"thread": hz_thread_id, "chunk": seed_chunk_id.clone(), "hash": seed_hash_32}]
+        })),
+    )
+    .await;
+    assert_eq!(st_comp, StatusCode::OK, "compose failed: {comp_body}");
+
+    let mut read_handles = Vec::with_capacity(8);
+    for idx in 0..8usize {
+        let r = router.clone();
+        let rec_id = seed_chunk_id.clone();
+        read_handles.push(tokio::spawn(async move {
+            if idx % 2 == 0 {
+                send_json(
+                    &r,
+                    Method::POST,
+                    "/v1/compose",
+                    Some(owner_key),
+                    Some(json!({
+                        "userId": "u-conc",
+                        "action": "read",
+                        "id": "question-conc"
+                    })),
+                )
+                .await
+            } else {
+                send_json(
+                    &r,
+                    Method::POST,
+                    "/v1/resolve",
+                    Some(owner_key),
+                    Some(json!({
+                        "userId": "u-conc",
+                        "chunkIds": [rec_id]
+                    })),
+                )
+                .await
+            }
+        }));
+    }
+    for (idx, h) in read_handles.into_iter().enumerate() {
+        let (st, body) = h.await.expect("read/resolve task");
+        assert_eq!(st, StatusCode::OK, "concurrent read/resolve {idx} failed: {body}");
+    }
+
+    srv.close().await.expect("close");
+}

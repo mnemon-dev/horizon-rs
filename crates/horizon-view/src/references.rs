@@ -14,8 +14,8 @@ impl ViewStore {
         if !id.starts_with("question-") || !horizon_safety::view_string(id, 128) {
             return Err(ViewError::Invalid);
         }
-        let (state, token) = self.load_raw(id)?;
-        let Some(search) = state.search else {
+        let (state, token, _) = self.load_raw_arc(id)?;
+        let Some(ref search) = state.search else {
             return Err(ViewError::Invalid);
         };
         if search.witnesses.is_empty() {
@@ -23,10 +23,10 @@ impl ViewStore {
         }
         Ok(Composition {
             id: id.to_string(),
-            task: state.spec.task,
+            task: state.spec.task.clone(),
             revision: token,
             generation: state.serial,
-            evidence: search.witnesses,
+            evidence: search.witnesses.clone(),
         })
     }
 
@@ -41,7 +41,7 @@ impl ViewStore {
         let mut sources = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT r.source_id,r.content_hash,c.start_byte,c.end_byte FROM hz_evidence e
              JOIN hz_chunks c ON e.chunk_id=c.chunk_id JOIN hz_records r ON r.record_id=c.record_id
              WHERE e.target_kind='thread' AND e.target_id=?1 AND e.chunk_id=?2 AND r.consolidated=1",

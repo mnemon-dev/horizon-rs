@@ -730,14 +730,11 @@ fn test_ts_golden_and_multiterm_rounding_warm_cache_without_fts_and_prefix_1() {
     for d in round_fixture["documents"].as_array().expect("documents") {
         let id = d["id"].as_str().expect("id");
         let text = d["text"].as_str().expect("text");
-        r_docs.push(QueryDoc {
-            rec: InternalRecord {
-                id: id.to_string(),
-                search_text: text.to_string(),
-                ..Default::default()
-            },
-            search_lower: None,
-        });
+        r_docs.push(QueryDoc::new(InternalRecord {
+            id: id.to_string(),
+            search_text: text.to_string(),
+            ..Default::default()
+        }));
         let mut up = sample(id, "");
         up.search_text = text.to_string();
         r_upserts.push(up);
@@ -3073,16 +3070,17 @@ fn test_vector_chunks_persist_duplicates_and_keep_ranks() {
     };
 
     let mut rows: Vec<QueryDoc> = (0..8193)
-        .map(|i| QueryDoc {
-            rec: InternalRecord {
+        .map(|i| {
+            QueryDoc::new(InternalRecord {
                 id: format!("{i:08x}-0000-0000-0000-000000000000"),
                 vector_text: i.to_string(),
                 ..Default::default()
-            },
-            search_lower: None,
+            })
         })
         .collect();
-    rows[8192].rec.vector_text = rows[0].rec.vector_text.clone();
+    let mut dup_rec = (*rows[8192]).clone();
+    dup_rec.vector_text = rows[0].vector_text.clone();
+    rows[8192] = QueryDoc::new(dup_rec);
 
     let mut want = vec![rows[0].id.clone(), rows[8192].id.clone()];
     for row in &rows[1..199] {
@@ -3558,4 +3556,1070 @@ fn test_unicode_codepoint_tokenization_sweep_and_scale_bench_invariants() {
         supp_han_tested > 4_000,
         "expected supplementary Han codepoints in sweep, got {supp_han_tested}"
     );
+}
+
+fn make_zipf_scale_texts(count: usize) -> Vec<String> {
+    let topics = [
+        "storage engine WAL checkpoint compaction throughput latency",
+        "distributed consensus lease heartbeat failover quorum election",
+        "vector embedding cosine quantization inner product recall",
+        "compiler typechecker borrow lifetime monomorphization codegen",
+        "kubernetes ingress envoy circuit breaker retry backoff",
+        "authentication session token rotation audit policy fence",
+        "observability tracing histogram percentile flamegraph allocation",
+        "scheduler work-stealing park unpark futex contention queue",
+    ];
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = topics[i % topics.len()];
+        let extra = if i % 50 == 0 {
+            "Athena OptMem canarytoken İskender 分布式记忆架构 灰度发布"
+        } else if i % 15 == 0 {
+            "HttpServer SQLite FastAPI Service3 İstanbul"
+        } else if i % 7 == 0 {
+            "SQLite Service1 memory consolidation timeline"
+        } else {
+            "workspace note record entry revision snapshot"
+        };
+        out.push(format!(
+            "Record #{i:05}: {base}. Context: {extra}. Observed metric={}ms at shard-{}.",
+            (i * 13) % 97,
+            i % 32
+        ));
+    }
+    out
+}
+
+#[test]
+fn test_incremental_delta_differential_equivalence_across_appends_updates_deletes_and_reopen() {
+    let dir = TempDirGuard::new("inc-diff-oracle");
+    let store = open_unified(dir.path(), false).expect("open_unified");
+    let _rt = store.start_runtime().expect("start_runtime");
+
+    store
+        .register_source(
+            None,
+            crate::types::RegisterSourceRequest {
+                spec: crate::types::SourceSpec {
+                    id: "notes".to_string(),
+                    kind: "documents".to_string(),
+                    name: "Notes".to_string(),
+                    consolidation: "background".to_string(),
+                    writes: "replace".to_string(),
+                    ..Default::default()
+                },
+                if_version: String::new(),
+            },
+        )
+        .expect("register source");
+
+    let full_policy = IndexPolicy {
+        version: 1,
+        lexical: true,
+        entities: true,
+        relations: true,
+        temporal: true,
+        supersedes: true,
+        recency: true,
+        traversal: true,
+    };
+
+    let texts = make_zipf_scale_texts(60);
+    // Initial seed of 40 records with sessions, timestamps, entities, and causal/supersedes links.
+    let mut initial_upserts = Vec::with_capacity(40);
+    for i in 0..40 {
+        let mut data = json!({
+            "sourceId": "notes",
+            "session": format!("sess-{}", i % 4),
+            "eventAt": format!("2026-01-{:02}T12:00:00Z", (i % 28) + 1),
+            "entities": [format!("Service{}", i % 7), "İstanbul"],
+        });
+        if i >= 2 {
+            data.as_object_mut().unwrap().insert(
+                "links".to_string(),
+                json!([{
+                    "id": format!("rec-{:04}", i - 2),
+                    "version": 1,
+                    "type": if i % 2 == 0 { "causal" } else { "entity" },
+                    "weight": 0.85
+                }]),
+            );
+        }
+        initial_upserts.push(indexed_record(&format!("rec-{i:04}"), &texts[i], data));
+    }
+    store
+        .put(PutRequest {
+            upsert: initial_upserts,
+            ..Default::default()
+        })
+        .expect("seed put");
+    store.catch_up_lexical().expect("catch up seed");
+
+    // Warm all caches on initial corpus
+    let warm_queries = [
+        "Why Athena OptMem architecture",
+        "HttpServer SQLite canarytoken İskender",
+        "分布式记忆架构 灰度发布",
+        "Service3 Incident write amplification",
+    ];
+    for q in warm_queries {
+        let _ = store
+            .query(index_request(q, Some(full_policy.clone())))
+            .expect("warm words+smart-recall");
+        let mut bm25_req = index_request(q, Some(full_policy.clone()));
+        bm25_req.input.insert("match".to_string(), json!("bm25"));
+        let _ = store.query(bm25_req).expect("warm bm25+smart-recall");
+    }
+    let _ = store
+        .adjacent("", Scope::default(), &["rec-0004".to_string()], 2)
+        .expect("warm adjacent");
+
+    // Execute 15 mixed delta mutations: pure appends, in-place record updates (version bumps),
+    // supersedes claims, source document syncs, and explicit record deletions.
+    for step in 0..15usize {
+        match step % 3 {
+            0 => {
+                // Pure append of 2 new records + 1 source document sync
+                let id_a = format!("rec-{:04}", 40 + step * 2);
+                let id_b = format!("rec-{:04}", 40 + step * 2 + 1);
+                let up_a = indexed_record(
+                    &id_a,
+                    &texts[(40 + step) % texts.len()],
+                    json!({
+                        "sourceId": "notes",
+                        "session": format!("sess-{}", step % 4),
+                        "eventAt": format!("2026-03-{:02}T09:00:00Z", (step % 20) + 1),
+                        "links": [{"id": "rec-0005", "version": 1, "type": "causal", "weight": 0.9}]
+                    }),
+                );
+                let up_b = indexed_record(
+                    &id_b,
+                    &format!("UniqueProbe{step} needle Service{} İstanbul", step % 7),
+                    json!({
+                        "sourceId": "notes",
+                        "session": format!("sess-{}", step % 4),
+                        "eventAt": format!("2026-04-{:02}T09:00:00Z", (step % 20) + 1),
+                        "mnemonSupersedes": {"id": "rec-0001", "version": 1}
+                    }),
+                );
+                store
+                    .put(PutRequest {
+                        upsert: vec![up_a, up_b],
+                        ..Default::default()
+                    })
+                    .expect("append put");
+                let mut sync_req = crate::types::SyncSourceRequest {
+                    source_id: "notes".to_string(),
+                    upserts: vec![crate::types::PutSourceDocumentRequest {
+                        id: format!("doc-{step:03}"),
+                        title: format!("Doc {step}"),
+                        content: format!("Synced document {step} discussing OptMem and SQLite WAL."),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                store
+                    .sync_source_documents(None, &mut sync_req)
+                    .expect("sync_source_documents");
+            }
+            1 => {
+                // Replace an existing record (version bump 1 -> 2)
+                let target_idx = 6 + step;
+                let mut rep = indexed_record(
+                    &format!("rec-{target_idx:04}"),
+                    &format!("UpdatedReplacement{step} Athena FastAPI gRPC Service2"),
+                    json!({
+                        "sourceId": "notes",
+                        "session": "sess-1",
+                        "eventAt": "2026-05-15T00:00:00Z",
+                        "entities": [format!("ReplacedEntity{step}")]
+                    }),
+                );
+                let mut rv: JsonValue = serde_json::from_str(&rep.record_json).unwrap();
+                rv["version"] = json!(2);
+                rep.record_json = serde_json::to_string(&rv).unwrap();
+                store
+                    .put(PutRequest {
+                        upsert: vec![rep],
+                        ..Default::default()
+                    })
+                    .expect("replace put");
+            }
+            _ => {
+                // Delete an existing record + append 1 new record
+                let del_id = format!("rec-{:04}", 20 + step / 3);
+                let add_id = format!("rec-extra-{step:03}");
+                store
+                    .put(PutRequest {
+                        upsert: vec![indexed_record(
+                            &add_id,
+                            &format!("PostDeleteNote{step} 分布式记忆架构 canarytoken"),
+                            json!({
+                                "sourceId": "notes",
+                                "session": "sess-0",
+                                "eventAt": "2026-06-01T00:00:00Z"
+                            }),
+                        )],
+                        delete: vec![del_id],
+                        ..Default::default()
+                    })
+                    .expect("delete+append put");
+            }
+        }
+
+        // Verify both pre-FTS (`match: "words"`) and post-FTS (`catch_up_lexical` + `match: "bm25"`)
+        // against a brand-new cold reader/unified Store opened fresh on disk at this exact revision!
+        store.catch_up_lexical().expect("catch_up_lexical");
+        let cold = open_unified(dir.path(), true).expect("open cold oracle");
+
+        assert_eq!(
+            store.get_source(None, "notes").expect("inc get_source"),
+            cold.get_source(None, "notes").expect("cold get_source"),
+            "step {step} get_source mismatch"
+        );
+        assert_eq!(
+            store.list_sources(None).expect("inc list_sources"),
+            cold.list_sources(None).expect("cold list_sources"),
+            "step {step} list_sources mismatch"
+        );
+        assert_eq!(
+            store
+                .heads(
+                    "",
+                    Scope {
+                        source_ids: vec!["notes".to_string()],
+                        ..Default::default()
+                    }
+                )
+                .expect("inc heads"),
+            cold.heads(
+                "",
+                Scope {
+                    source_ids: vec!["notes".to_string()],
+                    ..Default::default()
+                }
+            )
+            .expect("cold heads"),
+            "step {step} heads mismatch"
+        );
+
+        for q in [
+            "Why Athena OptMem architecture",
+            "HttpServer SQLite canarytoken İskender",
+            "分布式记忆架构 灰度发布",
+            &format!("UniqueProbe{}", (step / 3) * 3),
+            &format!("UpdatedReplacement{step} ReplacedEntity{step}"),
+            "Synced document WAL",
+        ] {
+            for mode in ["words", "bm25"] {
+                let mut req_q = index_request(q, Some(full_policy.clone()));
+                req_q.input.insert("match".to_string(), json!(mode));
+                let got_inc = store.query(req_q.clone()).expect("inc query");
+                let got_cold = cold.query(req_q).expect("cold query");
+                assert_eq!(
+                    got_inc, got_cold,
+                    "step {step} mode={mode} query={q:?} incremental vs cold mismatch"
+                );
+            }
+            // Plain non-indexed lexical query parity
+            let mut plain_req = QueryRequest::default();
+            plain_req.input.insert("query".to_string(), json!(q));
+            plain_req.input.insert("match".to_string(), json!("words"));
+            assert_eq!(
+                store.query(plain_req.clone()).expect("inc plain"),
+                cold.query(plain_req).expect("cold plain"),
+                "step {step} plain words query={q:?} mismatch"
+            );
+        }
+
+        let probe_adj_ids = vec![
+            "rec-0000".to_string(),
+            "rec-0004".to_string(),
+            "rec-0005".to_string(),
+            format!("rec-{:04}", 40 + (step / 3) * 6),
+        ];
+        assert_eq!(
+            store
+                .adjacent("", Scope::default(), &probe_adj_ids, 2)
+                .expect("inc adjacent"),
+            cold.adjacent("", Scope::default(), &probe_adj_ids, 2)
+                .expect("cold adjacent"),
+            "step {step} adjacent mismatch"
+        );
+        cold.close().expect("close cold");
+    }
+
+    store.close().expect("close store");
+}
+
+#[test]
+fn test_n_1_10_100_scaling_and_complexity_invariants() {
+    let full_policy = IndexPolicy {
+        version: 1,
+        lexical: true,
+        entities: true,
+        relations: true,
+        temporal: true,
+        supersedes: true,
+        recency: true,
+        traversal: true,
+    };
+
+    // Scale across n = 1 (100), n = 10 (1,000), and n = 100 (10,000 in release, 2,500 in debug so debug tests stay sub-second).
+    let max_n = if cfg!(debug_assertions) { 2_500 } else { 10_000 };
+    let sizes = [100usize, 1_000, max_n];
+
+    for &n in &sizes {
+        let texts = make_zipf_scale_texts(n + 16);
+        // 1. Direct BM25Index::top & LexicalIndex::search_n equivalence + timing vs full hits()+rank()
+        let bm25 = crate::bm25::BM25Index::new(&texts[..n]);
+        let sparse_q = "HttpServer canarytoken 分布式记忆架构";
+        let t_bm25 = std::time::Instant::now();
+        let mut top20 = Vec::new();
+        for _ in 0..50 {
+            top20 = bm25.top(sparse_q, 20);
+        }
+        let bm25_top_us = t_bm25.elapsed().as_nanos() as f64 / 50_000.0;
+        assert!(!top20.is_empty() && top20.len() <= 20);
+
+        let qdocs: Vec<QueryDoc> = (0..n)
+            .map(|i| {
+                QueryDoc::new(InternalRecord {
+                    id: format!("d-{i:05}"),
+                    search_text: texts[i].clone(),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let lex = LexicalIndex::new_from_docs(&qdocs);
+        let q_str = lower_text("Athena OptMem 灰度发布");
+        let t_lex_fast = std::time::Instant::now();
+        let mut got_top = Vec::new();
+        for _ in 0..50 {
+            got_top = lex.search_n(&q_str, 25);
+        }
+        let lex_top_us = t_lex_fast.elapsed().as_nanos() as f64 / 50_000.0;
+
+        let t_lex_full = std::time::Instant::now();
+        let mut want_top = Vec::new();
+        for _ in 0..50 {
+            want_top = crate::lexical::rank(lex.hits(&q_str), 25);
+        }
+        let lex_full_us = t_lex_full.elapsed().as_nanos() as f64 / 50_000.0;
+        assert_eq!(got_top, want_top, "LexicalIndex top-25 mismatch at N={n}");
+
+        // Also verify dense query (`df == N`) exact top-25 tie-breaking parity
+        let dense_q = lower_text("record context observed shard");
+        assert_eq!(
+            lex.search_n(&dense_q, 25),
+            crate::lexical::rank(lex.hits(&dense_q), 25),
+            "LexicalIndex dense top-25 mismatch at N={n}"
+        );
+
+        // 2. End-to-end Store O(Delta) read-after-write & O(Delta) save_timelines at scale n
+        let dir = TempDirGuard::new(&format!("scale-{n}"));
+        let store = open_unified(dir.path(), false).expect("open_unified");
+        let ov = crate::schema::open_overlay_for_store(&store, dir.path(), false).expect("overlay");
+        let _rt = store.start_runtime().expect("start_runtime");
+
+        store
+            .register_source(
+                Some(&ov),
+                crate::types::RegisterSourceRequest {
+                    spec: crate::types::SourceSpec {
+                        id: "src".to_string(),
+                        kind: "documents".to_string(),
+                        name: "Src".to_string(),
+                        consolidation: "background".to_string(),
+                        writes: "replace".to_string(),
+                        ..Default::default()
+                    },
+                    if_version: String::new(),
+                },
+            )
+            .expect("register src");
+
+        // Seed N records in batches
+        for start in (0..n).step_by(1000) {
+            let end = (start + 1000).min(n);
+            let batch: Vec<Upsert> = (start..end)
+                .map(|i| {
+                    indexed_record(
+                        &format!("r-{i:05}"),
+                        &texts[i],
+                        json!({
+                            "sourceId": "src",
+                            "session": format!("s-{}", i % 16),
+                            "eventAt": format!("2026-02-{:02}T10:00:00Z", (i % 28) + 1)
+                        }),
+                    )
+                })
+                .collect();
+            store
+                .put(PutRequest {
+                    upsert: batch,
+                    ..Default::default()
+                })
+                .expect("seed batch");
+        }
+        store.catch_up_lexical().expect("catch_up seed");
+
+        // Warm query & adjacent caches at size N
+        let mut sreq = index_request("Why Athena OptMem SQLite", Some(full_policy.clone()));
+        sreq.input.insert("match".to_string(), json!("bm25"));
+        sreq.candidate_limit = 50;
+        let warm_res = store.query(sreq.clone()).expect("warm query");
+        assert!(!warm_res.ids.is_empty());
+        let _ = store
+            .adjacent("", Scope::default(), &[format!("r-{:05}", n / 2)], 2)
+            .expect("warm adjacent");
+
+        // Seed timeline of size min(n, 500 in debug / n in release) and measure full vs O(Delta) 1-fact save
+        let tl_items = if cfg!(debug_assertions) { n.min(500) } else { n };
+        let mut tl = crate::timelines_ops::empty_timeline_state();
+        tl.watermark = n as i64;
+        tl.memory.threads.push(crate::types::Thread {
+            id: "th-main".to_string(),
+            title: "Architecture & Storage".to_string(),
+            ..Default::default()
+        });
+        for i in 0..tl_items {
+            let fkey = format!("fact.key.{i:05}");
+            tl.memory.fact_order.push(fkey.clone());
+            tl.memory.facts.insert(
+                fkey,
+                vec![crate::types::FactValue {
+                    fact_id: String::new(),
+                    value: format!("val-{i}"),
+                    records: vec![format!("r-{:05}", i % n)],
+                    ..Default::default()
+                }],
+            );
+        }
+        let t_tl_full = std::time::Instant::now();
+        let tok1 = ov
+            .save_timelines(Scope::default(), "", tl)
+            .expect("initial full save_timelines");
+        let tl_full_us = t_tl_full.elapsed().as_micros() as f64;
+        let (mut tl_bound, tok1_loaded) = ov
+            .load_timelines(Scope::default())
+            .expect("load bound timelines");
+        assert_eq!(tok1_loaded, tok1);
+
+        // Benchmark O(Delta) read-after-write (5 single-record puts + catch_up + 7-route Smart Recall + adjacent + get_source)
+        let t_raw_start = std::time::Instant::now();
+        let mut last_qres = QueryResult::default();
+        let mut last_new_id = String::new();
+        for k in 0..5usize {
+            let new_id = format!("r-delta-{n}-{k}");
+            store
+                .put(PutRequest {
+                    upsert: vec![indexed_record(
+                        &new_id,
+                        &format!("DeltaProbe{k} Athena OptMem SQLite 分布式记忆架构"),
+                        json!({
+                            "sourceId": "src",
+                            "session": "s-0",
+                            "eventAt": "2026-07-01T00:00:00Z"
+                        }),
+                    )],
+                    ..Default::default()
+                })
+                .expect("delta put");
+            store.catch_up_lexical().expect("delta catch_up");
+            last_qres = store.query(sreq.clone()).expect("delta query");
+            assert!(!last_qres.ids.is_empty());
+            let adj = store
+                .adjacent("", Scope::default(), std::slice::from_ref(&new_id), 1)
+                .expect("delta adjacent");
+            assert!(!adj.is_empty());
+            let src_st = store.get_source(Some(&ov), "src").expect("delta get_source");
+            assert_eq!(src_st.records, n + k + 1);
+            last_new_id = new_id;
+        }
+        let raw_avg_us = t_raw_start.elapsed().as_micros() as f64 / 5.0;
+
+        // Compare against cold full-N rebuild oracle (what pre-O(Delta) cache wipe performed on every write!)
+        // and simultaneously assert 100% result parity at scale N!
+        let cold_oracle = open_unified(dir.path(), true).expect("open cold_oracle");
+        let cold_ov =
+            crate::schema::open_overlay_for_store(&cold_oracle, dir.path(), true).expect("cold_ov");
+        let t_cold_raw = std::time::Instant::now();
+        let cold_qres = cold_oracle.query(sreq.clone()).expect("cold query");
+        let cold_adj = cold_oracle
+            .adjacent("", Scope::default(), std::slice::from_ref(&last_new_id), 1)
+            .expect("cold adjacent");
+        let cold_src = cold_oracle
+            .get_source(Some(&cold_ov), "src")
+            .expect("cold get_source");
+        let cold_rebuild_us = t_cold_raw.elapsed().as_micros() as f64;
+        assert_eq!(last_qres, cold_qres, "7-route query mismatch vs cold at N={n}");
+        assert!(!cold_adj.is_empty());
+        assert_eq!(cold_src.records, n + 5);
+
+        // Cold timelines JSON decode baseline vs warm load_timelines_arc
+        let t_cold_tl_load = std::time::Instant::now();
+        let (cold_tl_decoded, _) = cold_ov
+            .load_timelines(Scope::default())
+            .expect("cold load_timelines");
+        let cold_tl_load_us = t_cold_tl_load.elapsed().as_micros() as f64;
+        assert_eq!(cold_tl_decoded.memory.facts.len(), tl_items);
+        cold_ov.close().expect("close cold_ov");
+        cold_oracle.close().expect("close cold_oracle");
+
+        let t_warm_q = std::time::Instant::now();
+        for _ in 0..20 {
+            let r = store.query(sreq.clone()).expect("warm 7-route query");
+            assert!(!r.ids.is_empty());
+        }
+        let warm_q_us = t_warm_q.elapsed().as_micros() as f64 / 20.0;
+
+        let delta_fkey = format!("fact.key.delta.{n}");
+        tl_bound.memory.fact_order.push(delta_fkey.clone());
+        tl_bound.memory.facts.insert(
+            delta_fkey,
+            vec![crate::types::FactValue {
+                fact_id: String::new(),
+                value: "delta-val".to_string(),
+                records: vec!["r-00000".to_string()],
+                ..Default::default()
+            }],
+        );
+        let t_tl = std::time::Instant::now();
+        let tok2 = ov
+            .save_timelines(Scope::default(), &tok1, tl_bound)
+            .expect("delta save_timelines");
+        let tl_delta_us = t_tl.elapsed().as_micros() as f64;
+        assert_ne!(tok1, tok2);
+
+        let t_load_tl = std::time::Instant::now();
+        let mut last_arc_tl = None;
+        for _ in 0..50 {
+            let (arc_tl, ltok) = ov
+                .load_timelines_arc(Scope::default())
+                .expect("load_timelines_arc");
+            assert_eq!(ltok, tok2);
+            assert_eq!(arc_tl.memory.facts.len(), tl_items + 1);
+            last_arc_tl = Some(arc_tl);
+        }
+        let load_tl_us = t_load_tl.elapsed().as_nanos() as f64 / 50_000.0;
+
+        // Measure pure hz_* SQLite table projection: O(Delta) diff vs O(N) full wipe+reinsert
+        let mut tl_proj_next = (*last_arc_tl.unwrap()).clone();
+        let delta2_fkey = format!("fact.key.delta2.{n}");
+        tl_proj_next.memory.fact_order.push(delta2_fkey.clone());
+        tl_proj_next.memory.facts.insert(
+            delta2_fkey,
+            vec![crate::types::FactValue {
+                fact_id: String::new(),
+                value: "delta2-val".to_string(),
+                records: vec!["r-00001".to_string()],
+                ..Default::default()
+            }],
+        );
+        tl_proj_next
+            .bind_identities(Scope::default(), &tok2)
+            .expect("bind delta2");
+        let (hz_diff_us, hz_full_us) = {
+            let mut conn = store.write_db().lock();
+            let tx = conn.transaction().expect("tx");
+            let t_diff = std::time::Instant::now();
+            let pending = crate::timelines_ops::project_timeline_to_hz_in_tx_with_slot(
+                &tx,
+                Some(store.write_db()),
+                &Scope::default(),
+                &tok2,
+                "tok-sim-next",
+                &tl_proj_next,
+            )
+            .expect("hz diff");
+            let diff_us = t_diff.elapsed().as_nanos() as f64 / 1_000.0;
+            assert!(pending.is_some());
+            let fact_cnt_inc: usize = tx
+                .query_row("SELECT count(*) FROM hz_facts", [], |r| r.get(0))
+                .expect("count hz_facts");
+            assert_eq!(fact_cnt_inc, tl_items + 2);
+
+            let t_full = std::time::Instant::now();
+            crate::timelines_ops::project_timeline_to_hz_in_tx(
+                &tx,
+                &Scope::default(),
+                &tl_proj_next,
+            )
+            .expect("hz full");
+            let full_us = t_full.elapsed().as_nanos() as f64 / 1_000.0;
+            let fact_cnt_full: usize = tx
+                .query_row("SELECT count(*) FROM hz_facts", [], |r| r.get(0))
+                .expect("count hz_facts full");
+            assert_eq!(fact_cnt_full, tl_items + 2);
+            tx.rollback().expect("rollback sim");
+            (diff_us, full_us)
+        };
+
+        eprintln!(
+            "[perf-hz-store N={n:>5}] \
+             BM25::top20={bm25_top_us:.1}us | \
+             Lex::search25={lex_top_us:.1}us (vs full={lex_full_us:.1}us) | \
+             RAW_delta={raw_avg_us:.1}us (vs cold={cold_rebuild_us:.1}us) | \
+             warm_7route={warm_q_us:.1}us | \
+             hz_proj_diff={hz_diff_us:.1}us (vs full_wipe={hz_full_us:.1}us) | \
+             save_timelines={tl_delta_us:.1}us (vs full={tl_full_us:.1}us) | \
+             load_tl_arc={load_tl_us:.2}us (vs cold={cold_tl_load_us:.1}us)"
+        );
+
+        ov.close().expect("close ov");
+        store.close().expect("close store");
+    }
+}
+
+#[test]
+fn test_round2_progressive_fts_limit_cold_bm25_fast_raw_and_source_work_in_scope() {
+    let dir = TempDirGuard::new("round2-fastpaths");
+    let store = open_unified(dir.path(), false).expect("open_unified");
+    let ov = crate::schema::open_overlay_for_store(&store, dir.path(), false).expect("overlay");
+
+    for sid in ["src-a", "src-b"] {
+        store
+            .register_source(
+                Some(&ov),
+                crate::types::RegisterSourceRequest {
+                    spec: crate::types::SourceSpec {
+                        id: sid.to_string(),
+                        kind: "documents".to_string(),
+                        name: sid.to_string(),
+                        consolidation: "background".to_string(),
+                        writes: "replace".to_string(),
+                        ..Default::default()
+                    },
+                    if_version: String::new(),
+                },
+            )
+            .expect("register source");
+    }
+
+    // 1. Insert > 4,200 `memory-document` rows with empty `search_text` + 160 `memory-record` chunk rows
+    // so `max_fts_ver - v.docs.len() > 4,096`, exercising progressive `LIMIT` in `native_lexical`
+    // and cold direct SQLite FTS5 `try_cold_direct_bm25_query`.
+    for batch_start in (0..4_200usize).step_by(1_050) {
+        let docs: Vec<Upsert> = (batch_start..batch_start + 1_050)
+            .map(|i| {
+                let raw = json!({
+                    "id": format!("doc-parent-{i:04}"),
+                    "kind": "memory-document",
+                    "scope": "global",
+                    "state": "active",
+                    "version": 1,
+                    "title": format!("Doc {i}"),
+                    "content": "Large raw document payload skipped by FastRawRecordJson IgnoredAny",
+                    "data": {
+                        "sourceId": if i % 2 == 0 { "src-a" } else { "src-b" },
+                        "deleted": i % 97 == 0,
+                        "lines": [1, 2, 3, 4],
+                    },
+                    "createdAt": "2026-10-19T00:00:00Z"
+                });
+                Upsert {
+                    record_json: raw.to_string(),
+                    search_text: String::new(),
+                    vector_text: String::new(),
+                }
+            })
+            .collect();
+        store
+            .put(PutRequest {
+                upsert: docs,
+                ..Default::default()
+            })
+            .expect("put memory-document batch");
+    }
+
+    let texts = make_zipf_scale_texts(180);
+    let chunks_first: Vec<Upsert> = (0..120usize)
+        .map(|i| {
+            let sid = if i % 3 == 0 { "src-b" } else { "src-a" };
+            let raw = json!({
+                "id": format!("chunk-{i:04}"),
+                "kind": "memory-record",
+                "scope": "global",
+                "state": "active",
+                "version": 1,
+                "title": format!("Chunk {i}"),
+                "content": texts[i],
+                "data": {
+                    "sourceId": sid,
+                    "documentID": format!("doc-parent-{i:04}"),
+                    "session": format!("sess-{}", i % 8),
+                    "entities": [format!("Ent{}", i % 11), "Athena"],
+                    "eventAt": format!("2026-03-{:02}T12:00:00Z", (i % 28) + 1),
+                },
+                "createdAt": "2026-10-19T00:00:00Z"
+            });
+            Upsert {
+                record_json: raw.to_string(),
+                search_text: texts[i].clone(),
+                vector_text: texts[i].clone(),
+            }
+        })
+        .collect();
+    let hist_rev = store
+        .put(PutRequest {
+            upsert: chunks_first,
+            ..Default::default()
+        })
+        .expect("put first chunks");
+
+    let chunks_second: Vec<Upsert> = (120..160usize)
+        .map(|i| {
+            let sid = if i % 2 == 0 { "src-a" } else { "src-b" };
+            let raw = json!({
+                "id": format!("chunk-{i:04}"),
+                "kind": "memory-record",
+                "scope": "global",
+                "state": "active",
+                "version": 1,
+                "title": format!("Chunk {i}"),
+                "content": format!("{} RareBeaconToken", texts[i]),
+                "data": {
+                    "sourceId": sid,
+                    "session": format!("sess-{}", i % 8),
+                    "eventAt": "2026-04-15T08:30:00Z",
+                },
+                "createdAt": "2026-10-19T00:00:00Z"
+            });
+            let st = format!("{} RareBeaconToken", texts[i]);
+            Upsert {
+                record_json: raw.to_string(),
+                search_text: st.clone(),
+                vector_text: st,
+            }
+        })
+        .collect();
+    let latest_rev = store
+        .put(PutRequest {
+            upsert: chunks_second,
+            ..Default::default()
+        })
+        .expect("put second chunks");
+
+    // Build FTS5 and compute exact unoptimized full-scan FTS5 oracle (`candidate_limit: 0` -> no `LIMIT`),
+    // then verify BOTH warm progressive-LIMIT `native_lexical` AND cold direct SQLite FTS5 `try_cold_direct_bm25_query`!
+    store.enable_fresh_query_cache();
+    store.build_lexical().expect("build_lexical");
+    let make_bm25_req = |q: &str, lim: usize, scope: Scope, rev: &str| {
+        let mut req = QueryRequest {
+            revision: rev.to_string(),
+            scope,
+            candidate_limit: lim,
+            ..Default::default()
+        };
+        req.input.insert("query".to_string(), json!(q));
+        req.input.insert("match".to_string(), json!("bm25"));
+        req
+    };
+
+    let probes = [
+        ("Athena OptMem SQLite", 15usize, Scope::default()),
+        ("RareBeaconToken HttpServer", 10usize, Scope::default()),
+        (
+            "Athena RareBeaconToken 分布式记忆架构",
+            25usize,
+            Scope {
+                source_ids: vec!["src-a".to_string()],
+                ..Default::default()
+            },
+        ),
+        ("record context observed shard", 50usize, Scope::default()),
+    ];
+    let mut unbounded_fts_expected = Vec::new();
+    for (q, lim, sc) in &probes {
+        let mut full_res = store
+            .query(make_bm25_req(q, 0, sc.clone(), ""))
+            .expect("unbounded FTS5 bm25 oracle");
+        full_res.ids.truncate(*lim);
+        unbounded_fts_expected.push(full_res);
+    }
+    let mut hist_expected = store
+        .query(make_bm25_req(
+            "Athena RareBeaconToken",
+            0,
+            Scope::default(),
+            &hist_rev,
+        ))
+        .expect("unbounded historical FTS5 bm25 oracle");
+    hist_expected.ids.truncate(20);
+
+    for ((q, lim, sc), want) in probes.iter().zip(unbounded_fts_expected.iter()) {
+        let got_warm = store
+            .query(make_bm25_req(q, *lim, sc.clone(), ""))
+            .expect("warm progressive-limit FTS bm25");
+        assert_eq!(
+            &got_warm, want,
+            "warm progressive-limit FTS mismatch for query={q:?} limit={lim}"
+        );
+    }
+    let got_warm_hist = store
+        .query(make_bm25_req(
+            "Athena RareBeaconToken",
+            20,
+            Scope::default(),
+            &hist_rev,
+        ))
+        .expect("warm historical FTS bm25");
+    assert_eq!(got_warm_hist, hist_expected);
+
+    // Reopen completely cold store and verify `try_cold_direct_bm25_query` matches 100%
+    // WITHOUT initializing `LiveCorpusState` into RAM!
+    let cold_direct = open_unified(dir.path(), true).expect("open cold_direct");
+    assert!(
+        !cold_direct.index_state.live_corpus.lock().initialized,
+        "cold_direct must start with uninitialized LiveCorpusState"
+    );
+    for ((q, lim, sc), want) in probes.iter().zip(unbounded_fts_expected.iter()) {
+        let got_cold = cold_direct
+            .query(make_bm25_req(q, *lim, sc.clone(), ""))
+            .expect("cold direct FTS5 bm25");
+        assert_eq!(
+            &got_cold, want,
+            "cold direct FTS5 bm25 mismatch for query={q:?} limit={lim}"
+        );
+    }
+    assert!(
+        !cold_direct.index_state.live_corpus.lock().initialized,
+        "try_cold_direct_bm25_query must not materialize LiveCorpusState on cold bounded bm25 queries"
+    );
+    // Also verify historical pinned revision on cold store matches 100%
+    let got_cold_hist = cold_direct
+        .query(make_bm25_req(
+            "Athena RareBeaconToken",
+            20,
+            Scope::default(),
+            &hist_rev,
+        ))
+        .expect("cold historical bm25");
+    assert_eq!(got_cold_hist, hist_expected);
+    assert!(
+        !cold_direct.index_state.live_corpus.lock().initialized,
+        "cold historical direct FTS5 bm25 must also stay zero-corpus"
+    );
+    cold_direct.close().expect("close cold_direct");
+
+    // 2. Verify `FastRawRecordJson` vs `QueryDoc::from_record_and_value` across edge cases
+    for raw_payload in [
+        json!({
+            "id": "fr-1",
+            "kind": "memory-document",
+            "content": "huge ignored content ".repeat(64),
+            "data": {
+                "sourceId": "src-a",
+                "deleted": 1,
+                "session": "s-main",
+                "entities": ["Athena", "SQLite"],
+                "aliases": ["OptMem"],
+                "eventAt": "2026-05-01T10:20:30Z",
+                "links": [{"id": "chunk-0001", "version": 1, "type": "causal", "weight": 0.8}],
+                "mnemonSupersedes": {"id": "chunk-0000", "version": 1}
+            }
+        }),
+        json!({
+            "id": "fr-2",
+            "kind": "memory-document",
+            "data": {"sourceId": "src-b", "deleted": 0, "documentID": "doc-42", "date": "2026-05-02"}
+        }),
+        json!({
+            "id": "fr-3",
+            "kind": "note",
+            "data": {"deleted": true, "entities": "non-array-triggers-fallback"}
+        }),
+    ] {
+        let raw_str = raw_payload.to_string();
+        let base_rec = InternalRecord {
+            seq: 999_001,
+            id: raw_payload["id"].as_str().unwrap().to_string(),
+            version_id: 1,
+            kind: raw_payload["kind"].as_str().unwrap().to_string(),
+            scope: "global".to_string(),
+            state: "active".to_string(),
+            content: "large content".to_string(),
+            search_text: "Athena OptMem test".to_string(),
+            created_at: "2026-05-01T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        let d_fast = QueryDoc::from_record_and_raw(base_rec.clone(), &raw_str);
+        let d_val = QueryDoc::from_record_and_value(base_rec, &raw_payload);
+        assert_eq!(d_fast.is_deleted_doc(), d_val.is_deleted_doc());
+        assert_eq!(d_fast.session_key(), d_val.session_key());
+        assert_eq!(
+            d_fast.record().data.get("sourceId"),
+            d_val.record().data.get("sourceId")
+        );
+    }
+
+    // 3. Verify `Store::source_work_in_scope`, `source_values("memory-source", "")`,
+    // and `reconcile_source_memory` against reference `heads` + `source_work_for_targets` & cold store!
+    let (_, fast_src_vals) = store
+        .source_values("", "memory-source", "")
+        .expect("fast source_values");
+    assert_eq!(fast_src_vals.len(), 2);
+
+    let mut base_tl = crate::timelines_ops::empty_timeline_state();
+    // Add one valid pending item, one stale pending item, one settled processed item, and one stale processed item
+    let (rev_check, all_heads) = store.heads("", Scope::default()).expect("all heads");
+    assert_eq!(rev_check, latest_rev);
+    let h0 = all_heads
+        .iter()
+        .find(|h| h.id == "chunk-0000")
+        .expect("chunk-0000 head")
+        .clone();
+    let h1 = all_heads
+        .iter()
+        .find(|h| h.id == "chunk-0001")
+        .expect("chunk-0001 head")
+        .clone();
+    base_tl.pending.push(crate::types::PendingRecord {
+        id: h0.id.clone(),
+        version: h0.version,
+        source_id: h0.source_id.clone(),
+        ..Default::default()
+    });
+    base_tl.pending.push(crate::types::PendingRecord {
+        id: "non-existent-pending".to_string(),
+        version: 1,
+        source_id: "src-a".to_string(),
+        ..Default::default()
+    });
+    base_tl.source_processed.insert(
+        h1.id.clone(),
+        crate::types::SourceProgress {
+            version: h1.version,
+            checkpoint: 0,
+            event_at: "2026-03-02T12:00:00Z".to_string(),
+            ..Default::default()
+        },
+    );
+    base_tl.source_processed.insert(
+        "stale-deleted-id".to_string(),
+        crate::types::SourceProgress {
+            version: 1,
+            checkpoint: 0,
+            event_at: "2026-03-01T00:00:00Z".to_string(),
+            ..Default::default()
+        },
+    );
+
+    for target_set in [
+        HashMap::from([("src-a".to_string(), true)]),
+        HashMap::from([("src-b".to_string(), true), ("src-a".to_string(), false)]),
+        HashMap::new(),
+    ] {
+        let mut st_fast = base_tl.clone();
+        let mut st_ref = base_tl.clone();
+        let (got_rev, got_fresh) = store
+            .source_work_in_scope(Scope::default(), &mut st_fast, &target_set)
+            .expect("source_work_in_scope");
+        let (ref_rev, ref_heads) = store.heads("", Scope::default()).expect("ref heads");
+        let ref_fresh = store
+            .source_work_for_targets(&ref_rev, &ref_heads, &mut st_ref, &target_set)
+            .expect("source_work_for_targets");
+        assert_eq!(got_rev, ref_rev);
+        assert_eq!(got_fresh, ref_fresh, "fresh heads mismatch for {target_set:?}");
+        assert_eq!(st_fast.pending, st_ref.pending);
+        assert_eq!(st_fast.source_processed, st_ref.source_processed);
+        assert_eq!(st_fast.source_checkpoints, st_ref.source_checkpoints);
+        assert_eq!(st_fast.source_dirty, st_ref.source_dirty);
+    }
+
+    // Verify `reconcile_source_memory` on both unchanged (all cited live) and changed (deleted record) states!
+    let mut mem_tl = crate::timelines_ops::empty_timeline_state();
+    mem_tl.memory.threads.push(crate::types::Thread {
+        id: "th-1".to_string(),
+        title: "Thread 1".to_string(),
+        ..Default::default()
+    });
+    mem_tl.memory.fact_order.push("k1".to_string());
+    mem_tl.memory.facts.insert(
+        "k1".to_string(),
+        vec![crate::types::FactValue {
+            fact_id: "f1".to_string(),
+            value: "v1".to_string(),
+            records: vec!["chunk-0001".to_string(), "chunk-0002".to_string()],
+            ..Default::default()
+        }],
+    );
+    let h2 = all_heads
+        .iter()
+        .find(|h| h.id == "chunk-0002")
+        .expect("chunk-0002 head")
+        .clone();
+    mem_tl.source_processed.insert(
+        "chunk-0001".to_string(),
+        crate::types::SourceProgress {
+            version: h1.version,
+            checkpoint: 0,
+            event_at: "2026-03-02T12:00:00Z".to_string(),
+            ..Default::default()
+        },
+    );
+    mem_tl.source_processed.insert(
+        "chunk-0002".to_string(),
+        crate::types::SourceProgress {
+            version: h2.version,
+            checkpoint: 0,
+            event_at: "2026-03-03T12:00:00Z".to_string(),
+            ..Default::default()
+        },
+    );
+
+    let mut unchanged_tl = mem_tl.clone();
+    let t_rec = std::time::Instant::now();
+    for _ in 0..50 {
+        store
+            .reconcile_source_memory(Scope::default(), &mut unchanged_tl)
+            .expect("reconcile unchanged");
+    }
+    let rec_unchanged_us = t_rec.elapsed().as_nanos() as f64 / 50_000.0;
+    assert_eq!(unchanged_tl.memory.facts["k1"][0].records.len(), 2);
+
+    let t_sw = std::time::Instant::now();
+    let sw_targets = HashMap::from([("src-a".to_string(), true)]);
+    for _ in 0..20 {
+        let mut st_tmp = base_tl.clone();
+        let _ = store
+            .source_work_in_scope(Scope::default(), &mut st_tmp, &sw_targets)
+            .expect("bench source_work_in_scope");
+    }
+    let sw_us = t_sw.elapsed().as_nanos() as f64 / 20_000.0;
+
+    let cold_bench = open_unified(dir.path(), true).expect("open cold_bench");
+    let t_cold_bm25 = std::time::Instant::now();
+    let cold_bm25_res = cold_bench
+        .query(make_bm25_req("Athena OptMem SQLite", 15, Scope::default(), ""))
+        .expect("bench cold direct bm25");
+    let cold_direct_bm25_us = t_cold_bm25.elapsed().as_nanos() as f64 / 1_000.0;
+    assert_eq!(cold_bm25_res, unbounded_fts_expected[0]);
+    assert!(!cold_bench.index_state.live_corpus.lock().initialized);
+    cold_bench.close().expect("close cold_bench");
+
+    eprintln!(
+        "[perf-hz-store round2 4360-rows] cold_direct_bm25={cold_direct_bm25_us:.1}us | \
+         source_work_in_scope={sw_us:.1}us | reconcile_unchanged={rec_unchanged_us:.2}us"
+    );
+
+    // Now cite a missing/deleted record and verify `reconcile_source_memory` prunes identically to a cold store
+    mem_tl.memory.facts.get_mut("k1").unwrap()[0]
+        .records
+        .push("deleted-chunk-9999".to_string());
+    let mut fast_pruned = mem_tl.clone();
+    let mut cold_pruned = mem_tl;
+    store
+        .reconcile_source_memory(Scope::default(), &mut fast_pruned)
+        .expect("fast reconcile");
+    let cold_rec_store = open_unified(dir.path(), true).expect("open cold_rec_store");
+    cold_rec_store
+        .reconcile_source_memory(Scope::default(), &mut cold_pruned)
+        .expect("cold reconcile");
+    assert_eq!(fast_pruned.memory.facts, cold_pruned.memory.facts);
+    cold_rec_store.close().expect("close cold_rec_store");
+
+    ov.close().expect("close ov");
+    store.close().expect("close store");
 }

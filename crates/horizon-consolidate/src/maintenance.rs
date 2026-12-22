@@ -1,4 +1,3 @@
-use crate::compose::clone_memory;
 use horizon_store::{
     compare_event_at, remove_pending_in_place, source_document_identity, Directive, Event,
     FactValue, PendingRecord, StoreError, Thread, TimelineMemory, TimelineState,
@@ -54,24 +53,25 @@ pub struct Change {
     pub withdrawn: bool,
 }
 
-fn resolve_witness(w: &Witness, pending: &[PendingRecord]) -> Result<Vec<PendingRecord>, StoreError> {
+fn resolve_witness_indexed(
+    w: &Witness,
+    by_doc: &HashMap<(&str, &str), Vec<&PendingRecord>>,
+) -> Result<Vec<PendingRecord>, StoreError> {
     if w.document.is_empty() || w.hash.len() != 64 || w.start < 0 || w.end <= w.start {
         return Err(StoreError::source_invalid());
     }
     let w_start = w.start as usize;
     let w_end = w.end as usize;
     let parent = source_document_identity(&w.source, &w.document);
+    let Some(candidates) = by_doc.get(&(w.source.as_str(), parent.as_str())) else {
+        return Err(StoreError::SourceConflict);
+    };
     let mut rows = Vec::new();
-    for r in pending {
+    for &r in candidates {
         let Some(ref p) = r.span else {
             continue;
         };
-        if r.source_id != w.source
-            || p.message != parent
-            || p.sha256 != w.hash
-            || p.start >= w_end
-            || p.end <= w_start
-        {
+        if p.sha256 != w.hash || p.start >= w_end || p.end <= w_start {
             continue;
         }
         rows.push(r.clone());
@@ -114,6 +114,7 @@ impl ManagedBatch {
             return Err(StoreError::source_invalid());
         }
         let mut ids = Vec::new();
+        let mut seen_ids: HashSet<&str> = HashSet::with_capacity(refs.len() * 2);
         let mut date = String::new();
         for &i in refs {
             if i < 0 || (i as usize) >= self.rows.len() {
@@ -122,7 +123,7 @@ impl ManagedBatch {
             let idx = i as usize;
             self.used_witness[idx] = true;
             for r in &self.rows[idx] {
-                if !ids.contains(&r.id) {
+                if seen_ids.insert(r.id.as_str()) {
                     ids.push(r.id.clone());
                 }
                 self.used.insert(r.id.clone());
@@ -228,33 +229,93 @@ pub fn apply_maintenance(
     {
         return Err(StoreError::source_invalid());
     }
+    let mut by_doc: HashMap<(&str, &str), Vec<&PendingRecord>> =
+        HashMap::with_capacity(pending.len());
+    for r in pending {
+        if let Some(ref p) = r.span {
+            by_doc
+                .entry((r.source_id.as_str(), p.message.as_str()))
+                .or_default()
+                .push(r);
+        }
+    }
+    let mut needed_threads: HashSet<&str> = HashSet::new();
+    for c in &plan.changes {
+        if !c.thread.is_empty() && !c.thread.starts_with("new:") {
+            needed_threads.insert(c.thread.as_str());
+        }
+    }
+    let mut titles = HashMap::with_capacity(needed_threads.len());
+    if !needed_threads.is_empty() {
+        for t in &s.memory.threads {
+            if needed_threads.contains(t.id.as_str()) {
+                titles.insert(t.id.clone(), t.title.clone());
+                if titles.len() == needed_threads.len() {
+                    break;
+                }
+            }
+        }
+    }
     let mut b = ManagedBatch {
         rows: Vec::with_capacity(plan.evidence.len()),
         used: HashSet::new(),
         aliases: BTreeMap::new(),
-        titles: HashMap::new(),
+        titles,
         used_witness: vec![false; plan.evidence.len()],
     };
-    for t in &s.memory.threads {
-        b.titles.insert(t.id.clone(), t.title.clone());
-    }
     for ref_w in &plan.evidence {
-        let rows = resolve_witness(ref_w, pending)?;
+        let rows = resolve_witness_indexed(ref_w, &by_doc)?;
         b.rows.push(rows);
     }
-    let mut mem = clone_memory(&s.memory);
-    for c in &plan.changes {
-        b.add(&mut mem, c)?;
+
+    let orig_thread_seq = s.memory.thread_sequence;
+    let orig_threads_len = s.memory.threads.len();
+    let orig_events_len = s.memory.events.len();
+    let orig_directives_len = s.memory.directives.len();
+    let orig_fact_order_len = s.memory.fact_order.len();
+    let mut orig_fact_lens: HashMap<String, Option<usize>> = HashMap::new();
+
+    let apply_res: Result<(), StoreError> = (|| {
+        for c in &plan.changes {
+            if c.kind == "fact" && !c.key.trim().is_empty() {
+                orig_fact_lens
+                    .entry(c.key.clone())
+                    .or_insert_with(|| s.memory.facts.get(&c.key).map(|v| v.len()));
+            }
+            b.add(&mut s.memory, c)?;
+        }
+        if b.used_witness.iter().any(|&u| !u) {
+            return Err(StoreError::source_invalid());
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = apply_res {
+        s.memory.thread_sequence = orig_thread_seq;
+        s.memory.threads.truncate(orig_threads_len);
+        s.memory.events.truncate(orig_events_len);
+        s.memory.directives.truncate(orig_directives_len);
+        s.memory.fact_order.truncate(orig_fact_order_len);
+        for (k, prev_len) in orig_fact_lens {
+            match prev_len {
+                Some(len) => {
+                    if let Some(vec) = s.memory.facts.get_mut(&k) {
+                        vec.truncate(len);
+                    }
+                }
+                None => {
+                    s.memory.facts.remove(&k);
+                }
+            }
+        }
+        return Err(err);
     }
-    if b.used_witness.iter().any(|&u| !u) {
-        return Err(StoreError::source_invalid());
-    }
+
     let batch: Vec<PendingRecord> = pending
         .iter()
         .filter(|p| b.used.contains(&p.id))
         .cloned()
         .collect();
-    s.memory = mem;
     s.complete_source_batch(&batch, false);
     s.pending = remove_pending_in_place(&s.pending, &batch);
     s.order_by_evidence();

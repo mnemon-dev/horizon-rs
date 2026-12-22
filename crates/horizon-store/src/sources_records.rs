@@ -3,7 +3,9 @@ use crate::schema::{
     is_head_record, make_reference, resolve_revision, scope_key, sql_placeholders, visible_record,
     InternalRecord, Overlay, Store,
 };
-use crate::timelines_ops::{match_request_digest, memory_size, project_timeline_memory};
+use crate::timelines_ops::{
+    empty_timeline_state, match_request_digest, memory_size, project_timeline_memory,
+};
 use crate::types::*;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
@@ -12,6 +14,7 @@ use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::Arc;
 
 const DIALOGUE_LINE_LIMIT: usize = 540;
 const NOTE_CHUNK_LIMIT: usize = 600;
@@ -1992,11 +1995,12 @@ fn decode_source(value: &RecordValue) -> StoreResult<SourceState> {
     Ok(state)
 }
 
-fn build_source_status(
+pub(crate) fn build_source_status_from_iter<'a>(
     state: &SourceState,
     value: &RecordValue,
     docs: usize,
-    heads: &[Head],
+    total_heads_hint: Option<usize>,
+    heads: impl IntoIterator<Item = &'a Head>,
     completed: &BTreeMap<String, SourceProgress>,
 ) -> Source {
     let mut out = Source {
@@ -2010,6 +2014,18 @@ fn build_source_status(
         ready: 0,
         updated_at: value.updated_at.clone(),
     };
+    if let Some(total) = total_heads_hint {
+        if completed.is_empty() && state.spec.consolidation != "manual" {
+            out.records = total;
+            out.pending = total;
+            out.ready = if state.spec.consolidation == "background" {
+                total
+            } else {
+                0
+            };
+            return out;
+        }
+    }
     for h in heads {
         out.records += 1;
         if let Some(prog) = completed.get(&h.id) {
@@ -2029,6 +2045,23 @@ fn build_source_status(
         }
     }
     out
+}
+
+fn build_source_status(
+    state: &SourceState,
+    value: &RecordValue,
+    docs: usize,
+    heads: &[Head],
+    completed: &BTreeMap<String, SourceProgress>,
+) -> Source {
+    build_source_status_from_iter(
+        state,
+        value,
+        docs,
+        Some(heads.len()),
+        heads.iter(),
+        completed,
+    )
 }
 
 fn normalize_supersedes_list(items: &[String], self_id: &str) -> Option<Vec<String>> {
@@ -2386,23 +2419,26 @@ pub(crate) fn lookup_write_receipt_row(
     if op_id.trim().is_empty() {
         return Ok(None);
     }
-    let res = conn.query_row(
+    let mut stmt = match conn.prepare_cached(
         "SELECT receipt_id, op_id, action, source_id, request_digest, revision, response_json, created_at
          FROM write_receipts WHERE op_id = ?1",
-        params![op_id],
-        |r| {
-            Ok(WriteReceipt {
-                receipt_id: r.get(0)?,
-                op_id: r.get(1)?,
-                action: r.get(2)?,
-                source_id: r.get(3)?,
-                request_digest: r.get(4)?,
-                revision: r.get(5)?,
-                response_json: r.get(6)?,
-                created_at: r.get(7)?,
-            })
-        },
-    );
+    ) {
+        Ok(s) => s,
+        Err(e) if e.to_string().contains("no such table") => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let res = stmt.query_row(params![op_id], |r| {
+        Ok(WriteReceipt {
+            receipt_id: r.get(0)?,
+            op_id: r.get(1)?,
+            action: r.get(2)?,
+            source_id: r.get(3)?,
+            request_digest: r.get(4)?,
+            revision: r.get(5)?,
+            response_json: r.get(6)?,
+            created_at: r.get(7)?,
+        })
+    });
     match res {
         Ok(rec) => Ok(Some(rec)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -2418,11 +2454,15 @@ fn check_operation_conflict_for_receipt(
     if spec.op_id.trim().is_empty() {
         return Ok(());
     }
-    let res: Result<(String, String), rusqlite::Error> = conn.query_row(
+    let mut stmt = match conn.prepare_cached(
         "SELECT target_kind, request_digest FROM operations WHERE op_id = ?1",
-        params![spec.op_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    );
+    ) {
+        Ok(s) => s,
+        Err(e) if e.to_string().contains("no such table") => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let res: Result<(String, String), rusqlite::Error> =
+        stmt.query_row(params![spec.op_id], |r| Ok((r.get(0)?, r.get(1)?)));
     match res {
         Ok((target_kind, raw_digest)) => {
             if spec.action == TARGET_LITE_ADD
@@ -2470,20 +2510,20 @@ pub fn insert_write_receipt_tx(
         response_json,
         created_at: now_rfc3339_nano(),
     };
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO write_receipts(receipt_id, op_id, action, source_id, request_digest, revision, response_json, created_at)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            rec.receipt_id,
-            rec.op_id,
-            rec.action,
-            rec.source_id,
-            rec.request_digest,
-            rec.revision,
-            rec.response_json,
-            rec.created_at
-        ],
-    )?;
+    )?
+    .execute(params![
+        rec.receipt_id,
+        rec.op_id,
+        rec.action,
+        rec.source_id,
+        rec.request_digest,
+        rec.revision,
+        rec.response_json,
+        rec.created_at
+    ])?;
     Ok((rec, false))
 }
 
@@ -3162,13 +3202,35 @@ impl Store {
     ) -> StoreResult<(String, Vec<RecordValue>)> {
         let conn = self.read_conn()?;
         let (rev, resolved_hash) = resolve_revision(&conn, revision)?;
+        if kind == "memory-source" && source.is_empty() {
+            if let Some(src_ids) =
+                self.fast_active_source_record_ids(&conn, rev, &resolved_hash)?
+            {
+                if src_ids.is_empty() {
+                    return Ok((resolved_hash, Vec::new()));
+                }
+                let snap = self.read_records_with_conn(
+                    &conn,
+                    rev,
+                    resolved_hash.clone(),
+                    Some(&src_ids),
+                )?;
+                let mut out = Vec::with_capacity(snap.records.len());
+                for raw in snap.records {
+                    let val: RecordValue = crate::types::decode_json_lenient(&raw)
+                        .map_err(|_| StoreError::source_invalid())?;
+                    out.push(val);
+                }
+                return Ok((resolved_hash, out));
+            }
+        }
         let mut sql = String::from(
             "SELECT record_json FROM record_versions WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1) AND kind=?2",
         );
         let mut out = Vec::new();
         if source.is_empty() {
             sql.push_str(" ORDER BY seq");
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let mut rows = stmt.query(params![rev, kind])?;
             while let Some(row) = rows.next()? {
                 let raw: String = row.get(0)?;
@@ -3178,7 +3240,7 @@ impl Store {
             }
         } else {
             sql.push_str(" AND CASE WHEN json_type(record_json,'$.data.sourceId')='text' THEN json_extract(record_json,'$.data.sourceId') END = ?3 ORDER BY seq");
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let mut rows = stmt.query(params![rev, kind, source])?;
             while let Some(row) = rows.next()? {
                 let raw: String = row.get(0)?;
@@ -3188,6 +3250,11 @@ impl Store {
             }
         }
         Ok((resolved_hash, out))
+    }
+
+    pub fn source_exists(&self, id: &str) -> StoreResult<bool> {
+        let (opt, _) = self.source_at_opt("", id)?;
+        Ok(opt.is_some())
     }
 
     pub fn check_sources_exist(&self, ids: &[String]) -> StoreResult<()> {
@@ -3295,7 +3362,10 @@ impl Store {
         conn: &Connection,
         rev: i64,
     ) -> StoreResult<HashMap<String, usize>> {
-        let mut stmt = conn.prepare(
+        if let Some(fast) = self.fast_count_active_documents_by_source(conn, rev)? {
+            return Ok(fast);
+        }
+        let mut stmt = conn.prepare_cached(
             "SELECT COALESCE(json_extract(record_json, '$.data.sourceId'), ''), COUNT(*)
              FROM record_versions
              WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1)
@@ -3319,25 +3389,48 @@ impl Store {
         rev: i64,
         source_id: &str,
     ) -> StoreResult<usize> {
-        let n: usize = conn.query_row(
-            "SELECT COUNT(*)
-             FROM record_versions
-             WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1)
-               AND kind='memory-document'
-               AND json_extract(record_json, '$.data.sourceId')=?2
-               AND COALESCE(json_extract(record_json, '$.data.deleted'), 0) != 1",
-            params![rev, source_id],
-            |r| r.get(0),
-        )?;
+        if let Some(fast) = self.fast_count_active_source_documents(conn, rev, source_id)? {
+            return Ok(fast);
+        }
+        let n: usize = conn
+            .prepare_cached(
+                "SELECT COUNT(*)
+                 FROM record_versions
+                 WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1)
+                   AND kind='memory-document'
+                   AND json_extract(record_json, '$.data.sourceId')=?2
+                   AND COALESCE(json_extract(record_json, '$.data.deleted'), 0) != 1",
+            )?
+            .query_row(params![rev, source_id], |r| r.get(0))?;
         Ok(n)
     }
 
     pub fn list_sources(&self, overlay: Option<&Overlay>) -> StoreResult<SourceList> {
-        let (rev_num, revision_hash) = {
+        let (rev_num, revision_hash, fast_src_ids) = {
             let conn = self.read_conn()?;
-            resolve_revision(&conn, "")?
+            let (rn, rh) = resolve_revision(&conn, "")?;
+            let fast_ids = self.fast_active_source_record_ids(&conn, rn, &rh)?;
+            (rn, rh, fast_ids)
         };
-        let (_, values) = self.source_values(&revision_hash, "memory-source", "")?;
+        let values: Vec<RecordValue> = if let Some(src_ids) = fast_src_ids {
+            if src_ids.is_empty() {
+                Vec::new()
+            } else {
+                let snap = self.get(GetRequest {
+                    revision: revision_hash.clone(),
+                    ids: Some(src_ids),
+                })?;
+                let mut vals = Vec::with_capacity(snap.records.len());
+                for raw in snap.records {
+                    let val: RecordValue = crate::types::decode_json_lenient(&raw)
+                        .map_err(|_| StoreError::source_invalid())?;
+                    vals.push(val);
+                }
+                vals
+            }
+        } else {
+            self.source_values(&revision_hash, "memory-source", "")?.1
+        };
         let mut out = SourceList {
             revision: revision_hash.clone(),
             sources: Vec::new(),
@@ -3345,13 +3438,9 @@ impl Store {
         if values.is_empty() {
             return Ok(out);
         }
-        let doc_counts = {
-            let conn = self.read_conn()?;
-            self.count_active_documents_by_source(&conn, rev_num)?
-        };
         let completed = match overlay {
-            Some(ov) => ov.load_timelines(Scope::default())?.0.source_processed,
-            None => BTreeMap::new(),
+            Some(ov) => ov.load_timelines_arc(Scope::default())?.0,
+            None => Arc::new(empty_timeline_state()),
         };
         let mut decoded = Vec::with_capacity(values.len());
         let mut source_ids = Vec::with_capacity(values.len());
@@ -3360,6 +3449,35 @@ impl Store {
             source_ids.push(st.spec.id.clone());
             decoded.push((st, val));
         }
+        if !self.has_attachments.load(AtomicOrdering::Acquire) {
+            let conn = self.read_conn()?;
+            let mut fast_built = Vec::with_capacity(decoded.len());
+            let mut all_fast = true;
+            for (st, val) in &decoded {
+                if let Some(src_status) = self.fast_build_unrestricted_source_status(
+                    &conn,
+                    rev_num,
+                    &revision_hash,
+                    st,
+                    val,
+                    &completed.source_processed,
+                )? {
+                    fast_built.push(src_status);
+                } else {
+                    all_fast = false;
+                    break;
+                }
+            }
+            if all_fast {
+                out.sources = fast_built;
+                out.sources.sort_by(|a, b| a.spec.id.cmp(&b.spec.id));
+                return Ok(out);
+            }
+        }
+        let doc_counts = {
+            let conn = self.read_conn()?;
+            self.count_active_documents_by_source(&conn, rev_num)?
+        };
         let mut heads_by_source: HashMap<String, Vec<Head>> = HashMap::new();
         for batch in source_ids.chunks(32) {
             let (_, heads) = self.heads(
@@ -3382,8 +3500,13 @@ impl Store {
                 .get(&st.spec.id)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-            out.sources
-                .push(build_source_status(&st, &val, docs_count, hs, &completed));
+            out.sources.push(build_source_status(
+                &st,
+                &val,
+                docs_count,
+                hs,
+                &completed.source_processed,
+            ));
         }
         out.sources.sort_by(|a, b| a.spec.id.cmp(&b.spec.id));
         Ok(out)
@@ -3391,9 +3514,26 @@ impl Store {
 
     pub fn get_source(&self, overlay: Option<&Overlay>, id: &str) -> StoreResult<Source> {
         let (state, value, revision_hash) = self.source_at("", id)?;
-        let (rev_num, _) = {
+        let completed = match overlay {
+            Some(ov) => ov.load_timelines_arc(Scope::default())?.0,
+            None => Arc::new(empty_timeline_state()),
+        };
+        let rev_num = {
             let conn = self.read_conn()?;
-            resolve_revision(&conn, &revision_hash)?
+            let (rn, _) = resolve_revision(&conn, &revision_hash)?;
+            if !self.has_attachments.load(AtomicOrdering::Acquire) {
+                if let Some(fast_src) = self.fast_build_unrestricted_source_status(
+                    &conn,
+                    rn,
+                    &revision_hash,
+                    &state,
+                    &value,
+                    &completed.source_processed,
+                )? {
+                    return Ok(fast_src);
+                }
+            }
+            rn
         };
         let docs = {
             let conn = self.read_conn()?;
@@ -3406,11 +3546,13 @@ impl Store {
                 ..Default::default()
             },
         )?;
-        let completed = match overlay {
-            Some(ov) => ov.load_timelines(Scope::default())?.0.source_processed,
-            None => BTreeMap::new(),
-        };
-        Ok(build_source_status(&state, &value, docs, &heads, &completed))
+        Ok(build_source_status(
+            &state,
+            &value,
+            docs,
+            &heads,
+            &completed.source_processed,
+        ))
     }
 
     fn source_status_in_tx(
@@ -3423,10 +3565,22 @@ impl Store {
         revision_hash: &str,
     ) -> StoreResult<Source> {
         let (rev_num, _) = resolve_revision(tx, revision_hash)?;
+        if !resolved.has_restrictions {
+            if let Some(fast_src) = self.fast_build_unrestricted_source_status(
+                tx,
+                rev_num,
+                revision_hash,
+                state,
+                value,
+                completed,
+            )? {
+                return Ok(fast_src);
+            }
+        }
         let docs = self.count_active_source_documents(tx, rev_num, &state.spec.id)?;
         let mut heads = Vec::new();
         if !resolved.has_restrictions {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id, rowid, rev_from, scope
                  FROM record_versions
                  WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1)
@@ -3449,7 +3603,7 @@ impl Store {
                 });
             }
         } else {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id, kind, scope, workspace_id, session_id, state, rowid, rev_from,
                         CASE WHEN json_type(record_json,'$.data.sourceId')='text' THEN json_extract(record_json,'$.data.sourceId') END
                  FROM record_versions
@@ -3488,6 +3642,106 @@ impl Store {
             }
         }
         Ok(build_source_status(state, value, docs, &heads, completed))
+    }
+
+    /// Plans source consolidation checkpoint/ready_through bumps for one or more sources
+    /// at the current revision without committing a write transaction, returning
+    /// `(expected_raw_revision, source_record_upserts)` so callers can commit them
+    /// atomically alongside `save_timelines` and operation completion.
+    pub fn plan_request_source_consolidations(
+        &self,
+        ids: &[String],
+        through: &str,
+    ) -> StoreResult<(String, Vec<Upsert>)> {
+        if ids.is_empty() {
+            return Err(StoreError::source_invalid());
+        }
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut record_ids = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !valid_source_id(id) {
+                return Err(StoreError::source_invalid());
+            }
+            if seen.insert(id.as_str()) {
+                unique_ids.push(id.clone());
+                record_ids.push(source_identity("source", id, ""));
+            }
+        }
+        let snap = self.get(GetRequest {
+            revision: String::new(),
+            ids: Some(record_ids.clone()),
+        })?;
+        if snap.records.len() != record_ids.len() {
+            return Err(StoreError::SourceNotFound);
+        }
+        let revision = snap.revision;
+        let target = if through.is_empty() {
+            revision.as_str()
+        } else {
+            through
+        };
+        let mut decoded_map: HashMap<String, (SourceState, RecordValue)> =
+            HashMap::with_capacity(snap.records.len());
+        for raw in snap.records {
+            let value: RecordValue =
+                crate::types::decode_json_lenient(&raw).map_err(|_| StoreError::source_invalid())?;
+            let state = decode_source(&value)?;
+            if state.spec.consolidation == "off" {
+                return Err(StoreError::source_invalid());
+            }
+            decoded_map.insert(state.spec.id.clone(), (state, value));
+        }
+
+        let now = now_rfc3339_nano();
+        let mut upserts = Vec::with_capacity(unique_ids.len());
+        for id in &unique_ids {
+            let Some((mut state, mut value)) = decoded_map.remove(id) else {
+                return Err(StoreError::SourceNotFound);
+            };
+            let (_, heads) = self
+                .heads(
+                    target,
+                    Scope {
+                        source_ids: vec![id.clone()],
+                        ..Default::default()
+                    },
+                )
+                .map_err(|_| StoreError::source_invalid())?;
+            let mut ready = state.ready_through;
+            for h in heads {
+                ready = ready.max(h.version);
+            }
+            state.ready_through = ready;
+            state.checkpoint += 1;
+            value
+                .data
+                .insert("sourceState".to_string(), source_state_data(&state));
+            value.version += 1;
+            value.updated_at = now.clone();
+            upserts.push(encode_record(&value, ""));
+        }
+        Ok((revision, upserts))
+    }
+
+    /// Atomically bumps `ready_through` and `checkpoint` across multiple sources in a single `PutRequest`.
+    pub fn request_source_consolidations(
+        &self,
+        ids: &[String],
+        through: &str,
+    ) -> StoreResult<String> {
+        for _ in 0..3 {
+            let (revision, upserts) = self.plan_request_source_consolidations(ids, through)?;
+            match self.put(PutRequest {
+                expected_revision: Some(revision),
+                upsert: upserts,
+                ..Default::default()
+            }) {
+                Err(StoreError::Conflict) => continue,
+                other => return other,
+            }
+        }
+        Err(StoreError::SourceConflict)
     }
 
     pub fn request_source_consolidation(
@@ -3566,7 +3820,7 @@ impl Store {
                 ..Default::default()
             },
         )?;
-        let (organizer, _) = overlay.load_timelines(Scope::default())?;
+        let (organizer, _) = overlay.load_timelines_arc(Scope::default())?;
         let mut max_ver = 0i64;
         let mut settled = 0usize;
         for h in heads {
@@ -3592,6 +3846,168 @@ impl Store {
         state: &mut TimelineState,
     ) -> StoreResult<Vec<Head>> {
         self.source_work_for_targets(revision, heads, state, &HashMap::new())
+    }
+
+    /// Fast $O(\Delta + |\text{target\_heads}|)$ equivalent of:
+    /// `let (rev, heads) = store.heads("", scope)?; store.source_work_for_targets(&rev, &heads, state, target_set)`
+    /// avoiding $O(N)$ `Vec<Head>` and `HashMap` cloning across settled/non-target tenant records.
+    pub fn source_work_in_scope(
+        &self,
+        scope: Scope,
+        state: &mut TimelineState,
+        target_set: &HashMap<String, bool>,
+    ) -> StoreResult<(String, Vec<Head>)> {
+        let active_targets: Vec<String> = target_set
+            .iter()
+            .filter(|(_, &on)| on)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if scope.workspace_id.is_none()
+            && scope.session_id.is_none()
+            && scope.source_ids.is_empty()
+            && !self.has_attachments.load(AtomicOrdering::Acquire)
+        {
+            let (rev_num, revision) = {
+                let conn = self.read_conn()?;
+                let pair = resolve_revision(&conn, "")?;
+                self.ensure_live_corpus_synced(&conn, pair.0, &pair.1)?;
+                pair
+            };
+            let (_, values) = self.source_values(&revision, "memory-source", "")?;
+            let mut sources: HashMap<String, SourceState> = HashMap::with_capacity(values.len());
+            state.source_checkpoints.clear();
+            for val in values {
+                let src = decode_source(&val)?;
+                state
+                    .source_checkpoints
+                    .insert(src.spec.id.clone(), src.checkpoint);
+                sources.insert(src.spec.id.clone(), src);
+            }
+
+            let lc = self.index_state.live_corpus.lock();
+            if lc.initialized && lc.rev == rev_num && lc.hash == revision {
+                let lookup_head_ver = |id: &str| -> Option<i64> {
+                    let seq = *lc.id_to_seq.get(id)?;
+                    let doc = lc.by_seq.get(&seq)?;
+                    if is_head_record(doc.record(), &scope) {
+                        Some(doc.version_id)
+                    } else {
+                        None
+                    }
+                };
+
+                let mut kept = Vec::with_capacity(state.pending.len());
+                let mut queued = HashSet::with_capacity(state.pending.len());
+                for p in state.pending.drain(..) {
+                    if !p.source_id.is_empty() {
+                        let valid = lookup_head_ver(p.id.as_str()).is_some_and(|ver| {
+                            ver == p.version
+                                && sources
+                                    .get(&p.source_id)
+                                    .is_some_and(|s| s.admits(p.version))
+                        });
+                        if !valid {
+                            state.source_dirty = true;
+                            continue;
+                        }
+                    }
+                    queued.insert(p.id.clone());
+                    kept.push(p);
+                }
+                state.pending = kept;
+
+                let stale_ids: Vec<String> = state
+                    .source_processed
+                    .keys()
+                    .filter(|id| lookup_head_ver(id.as_str()).is_none())
+                    .cloned()
+                    .collect();
+                for id in stale_ids {
+                    state.source_processed.remove(&id);
+                    state.source_dirty = true;
+                }
+
+                let mut fresh_with_seq: Vec<(i64, Head)> = Vec::new();
+                if !active_targets.is_empty() {
+                    let mut seen_t = HashSet::with_capacity(active_targets.len());
+                    for target_sid in &active_targets {
+                        if !seen_t.insert(target_sid.as_str()) {
+                            continue;
+                        }
+                        let Some(src) = sources.get(target_sid) else {
+                            continue;
+                        };
+                        if src.spec.kind == "memory_model" || !src.spec.synthetic_origin.is_empty()
+                        {
+                            continue;
+                        }
+                        let cp = src.checkpoint;
+                        if let Some(hmap) = lc.global_heads_by_source.get(target_sid) {
+                            for (&seq, h) in hmap {
+                                if !src.admits(h.version) || queued.contains(&h.id) {
+                                    continue;
+                                }
+                                let is_settled = state
+                                    .source_processed
+                                    .get(&h.id)
+                                    .is_some_and(|p| p.settled(h.version, cp));
+                                if !is_settled {
+                                    fresh_with_seq.push((seq, h.clone()));
+                                }
+                            }
+                        }
+                    }
+                    drop(lc);
+                    if active_targets.len() > 1 {
+                        fresh_with_seq.sort_by_key(|(seq, _)| *seq);
+                    }
+                } else {
+                    for (sid, hmap) in &lc.global_heads_by_source {
+                        if sid.is_empty() {
+                            for (&seq, h) in hmap {
+                                if h.version > state.watermark {
+                                    fresh_with_seq.push((seq, h.clone()));
+                                }
+                            }
+                        } else if let Some(src) = sources.get(sid) {
+                            if src.spec.kind == "memory_model"
+                                || !src.spec.synthetic_origin.is_empty()
+                            {
+                                continue;
+                            }
+                            let cp = src.checkpoint;
+                            for (&seq, h) in hmap {
+                                if !src.admits(h.version) || queued.contains(&h.id) {
+                                    continue;
+                                }
+                                let is_settled = state
+                                    .source_processed
+                                    .get(&h.id)
+                                    .is_some_and(|p| p.settled(h.version, cp));
+                                if !is_settled {
+                                    fresh_with_seq.push((seq, h.clone()));
+                                }
+                            }
+                        } else {
+                            for (&seq, h) in hmap {
+                                if h.version > state.watermark {
+                                    let mut hc = h.clone();
+                                    hc.source_id.clear();
+                                    fresh_with_seq.push((seq, hc));
+                                }
+                            }
+                        }
+                    }
+                    drop(lc);
+                    fresh_with_seq.sort_by_key(|(seq, _)| *seq);
+                }
+                let fresh = fresh_with_seq.into_iter().map(|(_, h)| h).collect();
+                return Ok((revision, fresh));
+            }
+        }
+        let (revision, heads) = self.heads("", scope)?;
+        let fresh = self.source_work_for_targets(&revision, &heads, state, target_set)?;
+        Ok((revision, fresh))
     }
 
     pub fn source_work_for_targets(
@@ -3782,6 +4198,81 @@ impl Store {
         scope: Scope,
         state: &mut TimelineState,
     ) -> StoreResult<()> {
+        if state.memory.events.is_empty()
+            && state.memory.facts.is_empty()
+            && state.memory.directives.is_empty()
+        {
+            return Ok(());
+        }
+        if !self.has_attachments.load(AtomicOrdering::Acquire) {
+            let (rev_num, rev_hash) = {
+                let conn = self.read_conn()?;
+                let pair = resolve_revision(&conn, "")?;
+                self.ensure_live_corpus_synced(&conn, pair.0, &pair.1)?;
+                pair
+            };
+            let fast_check: Option<(bool, HashMap<String, bool>)> = {
+                let lc = self.index_state.live_corpus.lock();
+                if lc.initialized && lc.rev == rev_num && lc.hash == rev_hash {
+                    let mut checked: HashMap<String, bool> = HashMap::new();
+                    let mut is_ref_ok = |rid: &str| -> bool {
+                        if let Some(&cached_ok) = checked.get(rid) {
+                            return cached_ok;
+                        }
+                        let ok = lc
+                            .id_to_seq
+                            .get(rid)
+                            .and_then(|seq| lc.by_seq.get(seq))
+                            .filter(|doc| is_head_record(doc.record(), &scope))
+                            .is_some_and(|doc| {
+                                state
+                                    .source_processed
+                                    .get(rid)
+                                    .is_none_or(|prog| prog.version == doc.version_id && !prog.failed)
+                            });
+                        checked.insert(rid.to_string(), ok);
+                        ok
+                    };
+                    let mut check_slice = |refs: &[String]| -> bool {
+                        !refs.is_empty() && refs.iter().all(|id| is_ref_ok(id))
+                    };
+                    let mut changed = false;
+                    for ev in &state.memory.events {
+                        if !check_slice(&ev.records) {
+                            changed = true;
+                        }
+                    }
+                    for dir in &state.memory.directives {
+                        if !check_slice(&dir.records) {
+                            changed = true;
+                        }
+                    }
+                    for vals in state.memory.facts.values() {
+                        for fv in vals {
+                            if !check_slice(&fv.records) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    Some((changed, checked))
+                } else {
+                    None
+                }
+            };
+            if let Some((changed, checked)) = fast_check {
+                if !changed {
+                    return Ok(());
+                }
+                let before = memory_size(&state.memory);
+                let rebase =
+                    !state.source_checkpoints.is_empty() || !state.source_processed.is_empty();
+                state.memory = project_timeline_memory(&state.memory, &checked, rebase);
+                if memory_size(&state.memory) != before {
+                    state.source_dirty = true;
+                }
+                return Ok(());
+            }
+        }
         let (_, heads) = self.heads("", scope)?;
         let mut allowed = HashMap::with_capacity(heads.len());
         for h in heads {
@@ -3843,6 +4334,97 @@ impl Store {
             return Err(StoreError::source_invalid());
         }
         Ok((value, snap.revision))
+    }
+
+    pub fn get_source_documents_by_ids(
+        &self,
+        source: &str,
+        ids: &[String],
+    ) -> StoreResult<HashMap<String, SourceDocument>> {
+        if !valid_source_id(source) {
+            return Err(StoreError::source_invalid());
+        }
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut rec_ids = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if !horizon_safety::view_string(id, 512) {
+                return Err(StoreError::source_invalid());
+            }
+            if seen.insert(id.as_str()) {
+                rec_ids.push(source_identity("document", source, id));
+            }
+        }
+        for batch in rec_ids.chunks(500) {
+            let snap = self.get(GetRequest {
+                revision: String::new(),
+                ids: Some(batch.to_vec()),
+            })?;
+            for raw in snap.records {
+                let value: RecordValue =
+                    serde_json::from_str(&raw).map_err(|_| StoreError::source_invalid())?;
+                if value.kind != "memory-document"
+                    || value.data.get("sourceId").and_then(|v| v.as_str()) != Some(source)
+                {
+                    return Err(StoreError::source_invalid());
+                }
+                if value.data.get("deleted") == Some(&JsonValue::Bool(true)) {
+                    continue;
+                }
+                let doc = document_of(&value);
+                if !doc.id.is_empty() {
+                    out.insert(doc.id.clone(), doc);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn fetch_source_document_values_at(
+        &self,
+        revision: &str,
+        source: &str,
+        ids: &[String],
+    ) -> StoreResult<HashMap<String, RecordValue>> {
+        let mut out = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut rec_ids = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !horizon_safety::view_string(id, 512) {
+                return Err(StoreError::source_invalid());
+            }
+            rec_ids.push(source_identity("document", source, id));
+        }
+        for batch in rec_ids.chunks(500) {
+            let snap = self.get(GetRequest {
+                revision: revision.to_string(),
+                ids: Some(batch.to_vec()),
+            })?;
+            for raw in snap.records {
+                let value: RecordValue =
+                    serde_json::from_str(&raw).map_err(|_| StoreError::source_invalid())?;
+                let Some(doc_id) = value
+                    .data
+                    .get("sourceDocumentId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                else {
+                    return Err(StoreError::source_invalid());
+                };
+                if value.kind != "memory-document"
+                    || value.data.get("sourceId").and_then(|v| v.as_str()) != Some(source)
+                {
+                    return Err(StoreError::source_invalid());
+                }
+                out.insert(doc_id, value);
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_source_document(&self, source: &str, id: &str) -> StoreResult<SourceDocument> {
@@ -4022,17 +4604,27 @@ impl Store {
         &self,
         source: &SourceState,
         rev: &str,
-        mut req: PutSourceDocumentRequest,
+        req: PutSourceDocumentRequest,
     ) -> StoreResult<SourceDocumentPlan> {
         let old_res = self.source_document_at(rev, &req.source_id, &req.id);
-        let (old_opt, old_deleted) = match old_res {
-            Ok((old, _)) => {
-                let del = old.data.get("deleted") == Some(&JsonValue::Bool(true));
-                (Some(old), del)
-            }
-            Err(StoreError::SourceNotFound) => (None, false),
+        let old_opt = match old_res {
+            Ok((old, _)) => Some(old),
+            Err(StoreError::SourceNotFound) => None,
             Err(e) => return Err(e),
         };
+        self.plan_source_document_with_old(source, rev, req, old_opt)
+    }
+
+    fn plan_source_document_with_old(
+        &self,
+        source: &SourceState,
+        rev: &str,
+        mut req: PutSourceDocumentRequest,
+        old_opt: Option<RecordValue>,
+    ) -> StoreResult<SourceDocumentPlan> {
+        let old_deleted = old_opt
+            .as_ref()
+            .is_some_and(|old| old.data.get("deleted") == Some(&JsonValue::Bool(true)));
 
         let old_doc = old_opt.as_ref().map(document_of).unwrap_or_default();
         if let Some(old) = &old_opt {
@@ -4263,19 +4855,38 @@ impl Store {
         overlay: Option<&Overlay>,
         req: &mut SyncSourceRequest,
     ) -> StoreResult<SyncSourceResult> {
+        self.sync_source_documents_with_receipts(overlay, req, &mut [])
+    }
+
+    pub fn sync_source_documents_with_receipts(
+        &self,
+        overlay: Option<&Overlay>,
+        req: &mut SyncSourceRequest,
+        extra_receipts: &mut [ExtraSyncReceipt],
+    ) -> StoreResult<SyncSourceResult> {
         if let Some(receipt) = &req.receipt {
             if !receipt.op_id.trim().is_empty() {
                 if let Some(prev) = self.check_write_receipt_replay(receipt)? {
-                    if let Some(r_mut) = &mut req.receipt {
-                        r_mut.committed = prev;
-                        r_mut.replayed = true;
+                    if extra_receipts.is_empty() {
+                        if let Some(r_mut) = &mut req.receipt {
+                            r_mut.committed = prev;
+                            r_mut.replayed = true;
+                        }
+                        return Ok(SyncSourceResult::default());
                     }
-                    return Ok(SyncSourceResult::default());
+                }
+            }
+        }
+        for extra in extra_receipts.iter_mut() {
+            if !extra.receipt.op_id.trim().is_empty() {
+                if let Some(prev) = self.check_write_receipt_replay(&extra.receipt)? {
+                    extra.receipt.committed = prev;
+                    extra.receipt.replayed = true;
                 }
             }
         }
         for _ in 0..3 {
-            match self.sync_source_documents_once(overlay, req) {
+            match self.sync_source_documents_once(overlay, req, extra_receipts) {
                 Err(StoreError::Conflict) => continue,
                 other => return other,
             }
@@ -4283,10 +4894,98 @@ impl Store {
         Err(StoreError::SourceConflict)
     }
 
+    fn commit_unchanged_write_receipts_batch(
+        &self,
+        source_id: &str,
+        revision: &str,
+        out: &SyncSourceResult,
+        req: &mut SyncSourceRequest,
+        extra_receipts: &mut [ExtraSyncReceipt],
+    ) -> StoreResult<()> {
+        let has_primary = req
+            .receipt
+            .as_ref()
+            .is_some_and(|r| !r.op_id.trim().is_empty());
+        let has_extras = extra_receipts
+            .iter()
+            .any(|e| !e.receipt.op_id.trim().is_empty() && !e.receipt.replayed);
+        if self.readonly || (!has_primary && !has_extras) {
+            return Ok(());
+        }
+        if extra_receipts.is_empty() {
+            if let Some(receipt) = &req.receipt {
+                if !receipt.op_id.trim().is_empty() {
+                    let mut spec = receipt.clone();
+                    spec.source_id = source_id.to_string();
+                    if let Some(build_fn) = req.build_response.clone() {
+                        let out_clone = out.clone();
+                        spec.build_response =
+                            Some(std::sync::Arc::new(move |rev, rid| build_fn(&out_clone, rev, rid)));
+                    }
+                    let (rec, replayed) =
+                        self.commit_unchanged_write_receipt(&spec, revision)?;
+                    if let Some(r_mut) = &mut req.receipt {
+                        r_mut.committed = rec;
+                        r_mut.replayed = replayed;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let mut conn = self.db.lock_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut any_inserted = false;
+        if let Some(receipt) = &req.receipt {
+            if !receipt.op_id.trim().is_empty() {
+                let mut spec = receipt.clone();
+                spec.source_id = source_id.to_string();
+                if let Some(build_fn) = req.build_response.clone() {
+                    let out_clone = out.clone();
+                    spec.build_response =
+                        Some(std::sync::Arc::new(move |rev, rid| build_fn(&out_clone, rev, rid)));
+                }
+                let (rec, replayed) = insert_write_receipt_tx(&tx, &spec, revision)?;
+                if !replayed {
+                    any_inserted = true;
+                }
+                if let Some(r_mut) = &mut req.receipt {
+                    r_mut.committed = rec;
+                    r_mut.replayed = replayed;
+                }
+            }
+        }
+        for extra in extra_receipts.iter_mut() {
+            if extra.receipt.op_id.trim().is_empty() || extra.receipt.replayed {
+                continue;
+            }
+            let mut spec = extra.receipt.clone();
+            if spec.source_id.is_empty() {
+                spec.source_id = source_id.to_string();
+            }
+            if let Some(build_fn) = extra.build_response.clone() {
+                let out_clone = out.clone();
+                spec.build_response =
+                    Some(std::sync::Arc::new(move |rev, rid| build_fn(&out_clone, rev, rid)));
+            }
+            let (rec, replayed) = insert_write_receipt_tx(&tx, &spec, revision)?;
+            if !replayed {
+                any_inserted = true;
+            }
+            extra.receipt.committed = rec;
+            extra.receipt.replayed = replayed;
+        }
+        if any_inserted {
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
     fn sync_source_documents_once(
         &self,
         overlay: Option<&Overlay>,
         req: &mut SyncSourceRequest,
+        extra_receipts: &mut [ExtraSyncReceipt],
     ) -> StoreResult<SyncSourceResult> {
         if !valid_source_id(&req.source_id) || req.upserts.len() + req.deletes.len() > 2000 {
             return Err(StoreError::source_invalid());
@@ -4351,23 +5050,14 @@ impl Store {
 
         if normalized_upserts.is_empty() && req.deletes.is_empty() && auto_source_upsert.is_none() {
             out.source = self.get_source(overlay, &req.source_id)?;
-            if let Some(receipt) = &req.receipt {
-                if !receipt.op_id.trim().is_empty() {
-                    let mut spec = receipt.clone();
-                    spec.source_id = req.source_id.clone();
-                    if let Some(build_fn) = req.build_response.clone() {
-                        let out_clone = out.clone();
-                        spec.build_response =
-                            Some(std::sync::Arc::new(move |rev, rid| build_fn(&out_clone, rev, rid)));
-                    }
-                    let (rec, replayed) =
-                        self.commit_unchanged_write_receipt(&spec, &revision_hash)?;
-                    if let Some(r_mut) = &mut req.receipt {
-                        r_mut.committed = rec;
-                        r_mut.replayed = replayed;
-                    }
-                }
-            }
+            let src_id = req.source_id.clone();
+            self.commit_unchanged_write_receipts_batch(
+                &src_id,
+                &revision_hash,
+                &out,
+                req,
+                extra_receipts,
+            )?;
             return Ok(out);
         }
 
@@ -4379,8 +5069,19 @@ impl Store {
         let mut pending_documents = Vec::new();
         let mut pending_chunks = Vec::new();
 
+        let mut lookup_doc_ids = Vec::with_capacity(normalized_upserts.len() + req.deletes.len());
+        for u in &normalized_upserts {
+            lookup_doc_ids.push(u.id.clone());
+        }
+        for d in &req.deletes {
+            lookup_doc_ids.push(d.id.clone());
+        }
+        let mut existing_docs =
+            self.fetch_source_document_values_at(&revision_hash, &req.source_id, &lookup_doc_ids)?;
+
         for u in normalized_upserts {
-            let plan = self.plan_source_document(&source, &revision_hash, u)?;
+            let old_opt = existing_docs.remove(&u.id);
+            let plan = self.plan_source_document_with_old(&source, &revision_hash, u, old_opt)?;
             if !plan.pending.is_empty() {
                 pending_documents.extend(plan.pending);
                 for rref in &plan.doc.records {
@@ -4393,7 +5094,9 @@ impl Store {
         }
 
         for d in &req.deletes {
-            let (mut value, _) = self.source_document_at(&revision_hash, &req.source_id, &d.id)?;
+            let Some(mut value) = existing_docs.remove(&d.id) else {
+                return Err(StoreError::SourceNotFound);
+            };
             if value.data.get("deleted") == Some(&JsonValue::Bool(true)) {
                 if !d.if_version.is_empty()
                     && value.data.get("deletedVersion").and_then(|v| v.as_str())
@@ -4429,8 +5132,8 @@ impl Store {
         if !all_upserts.is_empty() || !all_deletes.is_empty() {
             all_deletes.sort();
             all_deletes.dedup();
-            let completed = if let Some(ov) = overlay {
-                let (organizer, _) = ov.load_timelines(Scope::default())?;
+            let completed_tl = if let Some(ov) = overlay {
+                let (organizer, _) = ov.load_timelines_arc(Scope::default())?;
                 for cid in &pending_chunks {
                     if let Some(prog) = organizer.source_processed.get(cid) {
                         if !prog.failed {
@@ -4438,9 +5141,9 @@ impl Store {
                         }
                     }
                 }
-                organizer.source_processed
+                organizer
             } else {
-                BTreeMap::new()
+                Arc::new(empty_timeline_state())
             };
             let resolved = self.resolve_effective_scope(
                 &revision_hash,
@@ -4451,11 +5154,16 @@ impl Store {
             )?;
 
             let mut receipt_result: Option<(WriteReceipt, bool)> = None;
+            let mut extra_results: Vec<Option<(WriteReceipt, bool)>> =
+                vec![None; extra_receipts.len()];
+            let extra_specs: Vec<ExtraSyncReceipt> = extra_receipts.to_vec();
+            let has_extras = !extra_specs.is_empty();
             let req_receipt = req.receipt.clone();
             let req_build_resp = req.build_response.clone();
             let req_source_id = req.source_id.clone();
             let out_ref = &mut out;
             let rr_ref = &mut receipt_result;
+            let er_ref = &mut extra_results;
 
             let put_res = self.put(PutRequest {
                 pending_documents,
@@ -4467,7 +5175,7 @@ impl Store {
                         tx,
                         &source,
                         &source_val,
-                        &completed,
+                        &completed_tl.source_processed,
                         &resolved,
                         new_rev,
                     )?;
@@ -4476,7 +5184,7 @@ impl Store {
                     if let Some(rcpt) = req_receipt {
                         if !rcpt.op_id.trim().is_empty() {
                             let mut spec = rcpt;
-                            spec.source_id = req_source_id;
+                            spec.source_id = req_source_id.clone();
                             if let Some(build_fn) = req_build_resp {
                                 let out_snap = out_ref.clone();
                                 spec.build_response = Some(std::sync::Arc::new(move |rev, rid| {
@@ -4485,10 +5193,27 @@ impl Store {
                             }
                             let (rec, replayed) = insert_write_receipt_tx(tx, &spec, new_rev)?;
                             *rr_ref = Some((rec, replayed));
-                            if replayed {
+                            if replayed && !has_extras {
                                 return Err(StoreError::other("__receipt_replayed__"));
                             }
                         }
+                    }
+                    for (idx, extra) in extra_specs.into_iter().enumerate() {
+                        if extra.receipt.op_id.trim().is_empty() || extra.receipt.replayed {
+                            continue;
+                        }
+                        let mut spec = extra.receipt;
+                        if spec.source_id.is_empty() {
+                            spec.source_id = req_source_id.clone();
+                        }
+                        if let Some(build_fn) = extra.build_response {
+                            let out_snap = out_ref.clone();
+                            spec.build_response = Some(std::sync::Arc::new(move |rev, rid| {
+                                build_fn(&out_snap, rev, rid)
+                            }));
+                        }
+                        let (rec, replayed) = insert_write_receipt_tx(tx, &spec, new_rev)?;
+                        er_ref[idx] = Some((rec, replayed));
                     }
                     Ok(())
                 })),
@@ -4496,8 +5221,16 @@ impl Store {
 
             match put_res {
                 Ok(_) => {
-                    if let (Some((rec, _)), Some(r_mut)) = (receipt_result, &mut req.receipt) {
+                    if let (Some((rec, replayed)), Some(r_mut)) = (receipt_result, &mut req.receipt)
+                    {
                         r_mut.committed = rec;
+                        r_mut.replayed = replayed;
+                    }
+                    for (idx, slot) in extra_results.into_iter().enumerate() {
+                        if let Some((rec, replayed)) = slot {
+                            extra_receipts[idx].receipt.committed = rec;
+                            extra_receipts[idx].receipt.replayed = replayed;
+                        }
                     }
                     return Ok(out);
                 }
@@ -4513,23 +5246,14 @@ impl Store {
         }
 
         out.source = self.get_source(overlay, &req.source_id)?;
-        if let Some(receipt) = &req.receipt {
-            if !receipt.op_id.trim().is_empty() {
-                let mut spec = receipt.clone();
-                spec.source_id = req.source_id.clone();
-                if let Some(build_fn) = req.build_response.clone() {
-                    let out_clone = out.clone();
-                    spec.build_response =
-                        Some(std::sync::Arc::new(move |rev, rid| build_fn(&out_clone, rev, rid)));
-                }
-                let (rec, replayed) =
-                    self.commit_unchanged_write_receipt(&spec, &revision_hash)?;
-                if let Some(r_mut) = &mut req.receipt {
-                    r_mut.committed = rec;
-                    r_mut.replayed = replayed;
-                }
-            }
-        }
+        let src_id = req.source_id.clone();
+        self.commit_unchanged_write_receipts_batch(
+            &src_id,
+            &revision_hash,
+            &out,
+            req,
+            extra_receipts,
+        )?;
         Ok(out)
     }
 
@@ -4830,6 +5554,7 @@ impl Store {
             );
             upserts[0] = encode_record(&value, "");
 
+            let corpus_guard = crate::query_index::StagedCorpusGuard::new(self);
             let new_rev = self.put_in_tx(
                 &tx,
                 &PutRequest {
@@ -4889,6 +5614,7 @@ impl Store {
                 )?;
             }
             tx.commit()?;
+            corpus_guard.commit();
             res
         };
         self.on_after_put();

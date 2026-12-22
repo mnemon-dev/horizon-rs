@@ -5,9 +5,10 @@ use crate::role_reading::{RoleReading, READ_FULL};
 use horizon_safety::js_len;
 use horizon_store::{
     empty_timeline_state, Event, MessageSpan, PendingRecord, RecordValue, SessionPosition,
+    TimelineMemory,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 impl RoleReading {
@@ -357,6 +358,7 @@ pub(crate) fn group_turns(rows: &mut [PendingRecord]) {
     rows.clone_from_slice(&out);
 }
 
+#[allow(dead_code)]
 pub(crate) fn turn_support<'a>(
     events: &[Event],
     records: &'a HashMap<String, PendingRecord>,
@@ -387,6 +389,95 @@ pub(crate) fn turn_support<'a>(
         for id in ids {
             let k = records.get(id).map(key_of).unwrap_or_default();
             let candidate = owner.get(&k).map(|s| s.as_str()).unwrap_or("");
+            if candidate.is_empty() || (!t.is_empty() && t != candidate) {
+                return String::new();
+            }
+            t = candidate.to_string();
+        }
+        t
+    }
+}
+
+pub(crate) fn turn_support_for_batch(
+    batch: &TimelineMemory,
+    pending: &[PendingRecord],
+    thread_of: &HashMap<String, String>,
+) -> impl Fn(&[String]) -> String {
+    let mut record_turns: HashMap<String, TurnKey> = HashMap::new();
+    let mut owner: HashMap<TurnKey, String> = HashMap::new();
+
+    if !batch.events.is_empty() && (!batch.fact_order.is_empty() || !batch.directives.is_empty()) {
+        let mut wanted_ids: HashSet<&str> = HashSet::new();
+        for e in &batch.events {
+            for id in &e.records {
+                wanted_ids.insert(id.as_str());
+            }
+        }
+        let mut has_queries = false;
+        for key in &batch.fact_order {
+            if let Some(vals) = batch.facts.get(key) {
+                for v in vals {
+                    for id in &v.records {
+                        wanted_ids.insert(id.as_str());
+                        has_queries = true;
+                    }
+                }
+            }
+        }
+        for d in &batch.directives {
+            for id in &d.records {
+                wanted_ids.insert(id.as_str());
+                has_queries = true;
+            }
+        }
+
+        if has_queries && !wanted_ids.is_empty() {
+            for r in pending {
+                if !wanted_ids.contains(r.id.as_str()) {
+                    continue;
+                }
+                if let Some(ref sp) = r.span {
+                    if !sp.position.turn.is_empty() {
+                        record_turns.insert(
+                            r.id.clone(),
+                            TurnKey {
+                                source: r.source_id.clone(),
+                                session: sp.position.session.clone(),
+                                turn: sp.position.turn.clone(),
+                            },
+                        );
+                        continue;
+                    }
+                }
+                record_turns.remove(&r.id);
+            }
+
+            for e in &batch.events {
+                for id in &e.records {
+                    let Some(k) = record_turns.get(id) else {
+                        continue;
+                    };
+                    let t = thread_of.get(&e.thread).cloned().unwrap_or_default();
+                    if let Some(prev) = owner.get(k) {
+                        if prev != &t {
+                            owner.insert(k.clone(), String::new());
+                        }
+                    } else {
+                        owner.insert(k.clone(), t);
+                    }
+                }
+            }
+        }
+    }
+
+    move |ids: &[String]| -> String {
+        let mut t = String::new();
+        for id in ids {
+            let candidate = record_turns
+                .get(id)
+                .and_then(|k| owner.get(k))
+                .map(|s| s.as_str())
+                .unwrap_or("");
             if candidate.is_empty() || (!t.is_empty() && t != candidate) {
                 return String::new();
             }

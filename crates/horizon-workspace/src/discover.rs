@@ -386,6 +386,12 @@ impl Server {
         if let Err(resp) = self.resolve_owner(&parts.extensions, &mut owner) {
             return resp;
         }
+        if !parsed.expand_context
+            && parsed.chunk_ids.len() + parsed.record_ids.len() <= 64
+            && self.users.try_acquire_ready_owner(admin, &owner).is_some()
+        {
+            return self.citations_resolve_sync(admin, owner, parsed);
+        }
         let me = Arc::clone(&self);
         tokio::task::spawn_blocking(move || me.citations_resolve_sync(admin, owner, parsed))
             .await

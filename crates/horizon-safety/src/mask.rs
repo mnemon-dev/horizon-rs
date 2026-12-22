@@ -1,4 +1,5 @@
 use regex::{Captures, Regex};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -12,6 +13,17 @@ pub const KIND_PHONE: &str = "phone";
 pub const KIND_ACCOUNT: &str = "account";
 pub const KIND_PASSPORT: &str = "passport";
 pub const KIND_LICENSE: &str = "license";
+
+const FLAG_SECRET: u16 = 1 << 0;
+const FLAG_PASSWORD: u16 = 1 << 1;
+const FLAG_IBAN: u16 = 1 << 2;
+const FLAG_SSN: u16 = 1 << 3;
+const FLAG_EMAIL: u16 = 1 << 4;
+const FLAG_ACCOUNT: u16 = 1 << 5;
+const FLAG_PASSPORT: u16 = 1 << 6;
+const FLAG_LICENSE: u16 = 1 << 7;
+const FLAG_CARD: u16 = 1 << 8;
+const FLAG_PHONE: u16 = 1 << 9;
 
 struct Patterns {
     card: Regex,
@@ -66,46 +78,315 @@ fn patterns() -> &'static Patterns {
     })
 }
 
+/// Fast single-pass sound over-approximation of which PII/secret rules can possibly match `text`.
+/// Guarantees zero false negatives across all UTF-8 inputs (including Unicode case-folding).
+#[inline]
+fn candidate_flags(text: &str) -> u16 {
+    let bytes = text.as_bytes();
+    if bytes.len() < 6 {
+        return 0;
+    }
+    let mut total_digits: usize = 0;
+    let mut cur_card_digits: usize = 0;
+    let mut max_card_digits: usize = 0;
+    let mut cur_ssn_digits: usize = 0;
+    let mut max_ssn_digits: usize = 0;
+    let mut cur_phone_digits: usize = 0;
+    let mut max_phone_digits: usize = 0;
+    let mut cur_iban_alnum: usize = 0;
+    let mut cur_iban_upper: usize = 0;
+    let mut cur_iban_digits: usize = 0;
+    let mut has_iban_cluster = false;
+
+    let mut has_secret_pair = false;
+    let mut has_pw_kw = false;
+    let mut has_pw_sep = false;
+    let mut has_pw_sym = false;
+    let mut has_dash = false;
+    let mut has_at = false;
+    let mut has_dot = false;
+    let mut has_acc_kw = false;
+    let mut has_pass_kw = false;
+    let mut has_lic_kw = false;
+
+    let mut prev: u8 = 0;
+    let mut win: u32 = 0;
+    for &b in bytes {
+        match b {
+            b'0'..=b'9' => {
+                win = 0;
+                total_digits += 1;
+                cur_card_digits += 1;
+                if cur_card_digits > max_card_digits {
+                    max_card_digits = cur_card_digits;
+                }
+                cur_ssn_digits += 1;
+                if cur_ssn_digits > max_ssn_digits {
+                    max_ssn_digits = cur_ssn_digits;
+                }
+                cur_phone_digits += 1;
+                if cur_phone_digits > max_phone_digits {
+                    max_phone_digits = cur_phone_digits;
+                }
+                cur_iban_alnum += 1;
+                cur_iban_digits += 1;
+                if cur_iban_alnum >= 15 && cur_iban_upper >= 2 && cur_iban_digits >= 2 {
+                    has_iban_cluster = true;
+                }
+            }
+            b'A'..=b'Z' => {
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_phone_digits = 0;
+                cur_iban_alnum += 1;
+                cur_iban_upper += 1;
+                if cur_iban_alnum >= 15 && cur_iban_upper >= 2 && cur_iban_digits >= 2 {
+                    has_iban_cluster = true;
+                }
+                if prev == b'A' && b == b'K' {
+                    has_secret_pair = true;
+                } else if prev == b'y' && b == b'J' {
+                    has_secret_pair = true;
+                }
+                let bl = b | 0x20;
+                win = (win << 8) | (bl as u32);
+                if bl == b'i' {
+                    has_pw_sep = true;
+                }
+                if (win & 0xFFFF) == 0x7061 || (win & 0x00FF_FFFF) == 0x0070_696e {
+                    has_pw_kw = true;
+                }
+                if win == 0x6163_636f || win == 0x6163_6374 {
+                    has_acc_kw = true;
+                } else if win == 0x706f_7274 {
+                    has_pass_kw = true;
+                } else if win == 0x6c69_6365 {
+                    has_lic_kw = true;
+                }
+            }
+            b'a'..=b'z' => {
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_phone_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+                if prev == b'x' && b == b'o' {
+                    has_secret_pair = true;
+                }
+                win = (win << 8) | (b as u32);
+                if b == b'i' {
+                    has_pw_sep = true;
+                }
+                if (win & 0xFFFF) == 0x7061 || (win & 0x00FF_FFFF) == 0x0070_696e {
+                    has_pw_kw = true;
+                }
+                if win == 0x6163_636f || win == 0x6163_6374 {
+                    has_acc_kw = true;
+                } else if win == 0x706f_7274 {
+                    has_pass_kw = true;
+                } else if win == 0x6c69_6365 {
+                    has_lic_kw = true;
+                }
+            }
+            b' ' => {
+                win = 0;
+                cur_ssn_digits = 0;
+            }
+            b'-' => {
+                win = 0;
+                has_dash = true;
+                has_pw_sym = true;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+                if prev == b'k' || prev == b'-' {
+                    has_secret_pair = true;
+                }
+            }
+            b'.' => {
+                win = 0;
+                has_dot = true;
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+            }
+            b'+' => {
+                win = 0;
+                has_pw_sym = true;
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+            }
+            b'(' | b')' => {
+                win = 0;
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+            }
+            b'_' => {
+                win = 0;
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_phone_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+                if matches!(prev, b'p' | b'o' | b'u' | b's' | b'r') {
+                    has_secret_pair = true;
+                }
+            }
+            b'@' => {
+                win = 0;
+                has_at = true;
+                has_pw_sym = true;
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_phone_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+            }
+            b':' => {
+                win = 0;
+                has_pw_sep = true;
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_phone_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+            }
+            b'=' => {
+                win = 0;
+                has_pw_sep = true;
+                has_pw_sym = true;
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_phone_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+            }
+            b'!' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'?' | b'~' => {
+                win = 0;
+                has_pw_sym = true;
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_phone_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+            }
+            _ => {
+                win = 0;
+                cur_card_digits = 0;
+                cur_ssn_digits = 0;
+                cur_phone_digits = 0;
+                cur_iban_alnum = 0;
+                cur_iban_upper = 0;
+                cur_iban_digits = 0;
+            }
+        }
+        prev = b;
+    }
+
+    let mut flags: u16 = 0;
+    if has_secret_pair {
+        flags |= FLAG_SECRET;
+    }
+    if has_pw_kw && has_pw_sep && (total_digits > 0 || has_pw_sym) {
+        flags |= FLAG_PASSWORD;
+    }
+    if has_iban_cluster {
+        flags |= FLAG_IBAN;
+    }
+    if max_ssn_digits >= 9 && has_dash {
+        flags |= FLAG_SSN;
+    }
+    if has_at && has_dot {
+        flags |= FLAG_EMAIL;
+    }
+    if max_card_digits >= 8 && has_acc_kw {
+        flags |= FLAG_ACCOUNT;
+    }
+    if total_digits >= 1 && has_pass_kw {
+        flags |= FLAG_PASSPORT;
+    }
+    if total_digits >= 1 && has_lic_kw {
+        flags |= FLAG_LICENSE;
+    }
+    if max_card_digits >= 13 {
+        flags |= FLAG_CARD;
+    }
+    if max_phone_digits >= 10 {
+        flags |= FLAG_PHONE;
+    }
+    flags
+}
+
+#[inline]
+fn apply_stage<'a, F>(current: Cow<'a, str>, rule: &Regex, rep: F) -> Cow<'a, str>
+where
+    F: FnMut(&Captures<'_>) -> String,
+{
+    match rule.replace_all(&current, rep) {
+        Cow::Borrowed(_) => current,
+        Cow::Owned(changed) => Cow::Owned(changed),
+    }
+}
+
 /// Mask returns text with every sensitive value of a recognized kind hidden,
 /// and how many of each kind it hid.
 pub fn mask(text: &str) -> (String, HashMap<String, usize>) {
+    let flags = candidate_flags(text);
+    if flags == 0 {
+        return (text.to_string(), HashMap::new());
+    }
+    mask_with_flags(text, flags)
+}
+
+fn mask_with_flags(text: &str, flags: u16) -> (String, HashMap<String, usize>) {
     let p = patterns();
     let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut cur: Cow<'_, str> = Cow::Borrowed(text);
 
-    let text = p
-        .secret
-        .replace_all(text, |_caps: &Captures| {
+    if (flags & FLAG_SECRET) != 0 {
+        cur = apply_stage(cur, &p.secret, |_caps: &Captures| {
             *counts.entry(KIND_SECRET.to_string()).or_insert(0) += 1;
             "[secret]".to_string()
-        })
-        .into_owned();
+        });
+    }
 
-    let text = p
-        .password
-        .replace_all(&text, |caps: &Captures| {
+    if (flags & FLAG_PASSWORD) != 0 {
+        cur = apply_stage(cur, &p.password, |caps: &Captures| {
             if !p.password_value.is_match(&caps[3]) {
                 return caps[0].to_string();
             }
             *counts.entry(KIND_PASSWORD.to_string()).or_insert(0) += 1;
             format!("{}{}[hidden]", &caps[1], &caps[2])
-        })
-        .into_owned();
+        });
+    }
 
-    let text = p
-        .iban
-        .replace_all(&text, |caps: &Captures| {
+    if (flags & FLAG_IBAN) != 0 {
+        cur = apply_stage(cur, &p.iban, |caps: &Captures| {
             let compact = caps[0].replace(' ', "");
             if !iban_valid(&compact) {
                 return caps[0].to_string();
             }
             *counts.entry(KIND_IBAN.to_string()).or_insert(0) += 1;
             format!("[IBAN ending {}]", &compact[compact.len() - 4..])
-        })
-        .into_owned();
+        });
+    }
 
-    let text = p
-        .ssn
-        .replace_all(&text, |caps: &Captures| {
+    if (flags & FLAG_SSN) != 0 {
+        cur = apply_stage(cur, &p.ssn, |caps: &Captures| {
             let (area, group, serial) = (&caps[1], &caps[2], &caps[3]);
             if area == "000"
                 || area == "666"
@@ -117,24 +398,23 @@ pub fn mask(text: &str) -> (String, HashMap<String, usize>) {
             }
             *counts.entry(KIND_SSN.to_string()).or_insert(0) += 1;
             format!("[SSN ending {}]", serial)
-        })
-        .into_owned();
+        });
+    }
 
-    let mut text = p
-        .email
-        .replace_all(&text, |_caps: &Captures| {
+    if (flags & FLAG_EMAIL) != 0 {
+        cur = apply_stage(cur, &p.email, |_caps: &Captures| {
             *counts.entry(KIND_EMAIL.to_string()).or_insert(0) += 1;
             "[email]".to_string()
-        })
-        .into_owned();
+        });
+    }
 
-    for (kind, rule) in [
-        (KIND_ACCOUNT, &p.account),
-        (KIND_PASSPORT, &p.passport),
-        (KIND_LICENSE, &p.license),
+    for (flag, kind, rule) in [
+        (FLAG_ACCOUNT, KIND_ACCOUNT, &p.account),
+        (FLAG_PASSPORT, KIND_PASSPORT, &p.passport),
+        (FLAG_LICENSE, KIND_LICENSE, &p.license),
     ] {
-        text = rule
-            .replace_all(&text, |caps: &Captures| {
+        if (flags & flag) != 0 {
+            cur = apply_stage(cur, rule, |caps: &Captures| {
                 let value: String = caps[2]
                     .chars()
                     .filter(|&c| c != ' ' && c != '-')
@@ -144,13 +424,12 @@ pub fn mask(text: &str) -> (String, HashMap<String, usize>) {
                 }
                 *counts.entry(kind.to_string()).or_insert(0) += 1;
                 format!("{}[{} ending {}]", &caps[1], kind, tail_four(&value))
-            })
-            .into_owned();
+            });
+        }
     }
 
-    let text = p
-        .card
-        .replace_all(&text, |caps: &Captures| {
+    if (flags & FLAG_CARD) != 0 {
+        cur = apply_stage(cur, &p.card, |caps: &Captures| {
             let m = &caps[0];
             let digits: String = m.chars().filter(|&c| c != ' ' && c != '-').collect();
             if !luhn_valid(&digits) || !consistent_groups(m) {
@@ -158,19 +437,18 @@ pub fn mask(text: &str) -> (String, HashMap<String, usize>) {
             }
             *counts.entry(KIND_CARD.to_string()).or_insert(0) += 1;
             format!("[card ending {}]", &digits[digits.len() - 4..])
-        })
-        .into_owned();
+        });
+    }
 
-    let text = p
-        .phone
-        .replace_all(&text, |caps: &Captures| {
+    if (flags & FLAG_PHONE) != 0 {
+        cur = apply_stage(cur, &p.phone, |caps: &Captures| {
             let digits: String = caps[0].chars().filter(|c| c.is_ascii_digit()).collect();
             *counts.entry(KIND_PHONE.to_string()).or_insert(0) += 1;
             format!("[phone ending {}]", &digits[digits.len() - 4..])
-        })
-        .into_owned();
+        });
+    }
 
-    (text, counts)
+    (cur.into_owned(), counts)
 }
 
 fn tail_four(value: &str) -> std::borrow::Cow<'_, str> {
@@ -381,5 +659,138 @@ mod tests {
         assert_eq!(comb_counts.get(KIND_PHONE), Some(&1));
         assert_eq!(comb_counts.get(KIND_CARD), Some(&1));
         assert_eq!(comb_counts.get(KIND_SSN), Some(&1));
+    }
+
+    #[test]
+    fn test_mask_prefilter_unicode_folding_and_differential_fuzz() {
+        // 1. Exhaustively check all Unicode code points against `(?i)` letters relied on by `candidate_flags`.
+        let re_p = Regex::new("(?i)^p$").unwrap();
+        let re_a = Regex::new("(?i)^a$").unwrap();
+        let re_c = Regex::new("(?i)^c$").unwrap();
+        let re_l = Regex::new("(?i)^l$").unwrap();
+        let re_i = Regex::new("(?i)^i$").unwrap();
+        let mut buf = [0u8; 4];
+        for cp in 0u32..=0x10FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            if ch.is_ascii() {
+                continue;
+            }
+            let s = ch.encode_utf8(&mut buf);
+            assert!(!re_p.is_match(s), "unexpected non-ASCII fold for p: U+{cp:04X}");
+            assert!(!re_a.is_match(s), "unexpected non-ASCII fold for a: U+{cp:04X}");
+            assert!(!re_c.is_match(s), "unexpected non-ASCII fold for c: U+{cp:04X}");
+            assert!(!re_l.is_match(s), "unexpected non-ASCII fold for l: U+{cp:04X}");
+            assert!(!re_i.is_match(s), "unexpected non-ASCII fold for i: U+{cp:04X}");
+        }
+
+        // 2. Clean prose / dates / timestamps must fast-exit with `candidate_flags == 0`.
+        for clean in [
+            "",
+            "short",
+            "2026-10-18T00:00:00Z memory chunk about architecture and latency",
+            "周五下午拍板灰度比例 10%，基础架构保持 SQLite WAL 模式不变。",
+            "Record doc-0042 updated at 2026-12-05 with p95=4ms and zero regression.",
+        ] {
+            assert_eq!(
+                candidate_flags(clean),
+                0,
+                "expected zero candidate flags for clean text: {clean:?}"
+            );
+            assert_eq!(mask(clean), mask_with_flags(clean, u16::MAX));
+        }
+
+        // 3. Differential fuzzing: 2,000 pseudo-random combinations of PII tokens, Unicode folds,
+        //    near-misses, digits, punctuation, and prose against `mask_with_flags(text, u16::MAX)`.
+        let fragments = [
+            "hello world ",
+            "2026-10-18 ",
+            "sk-abcdefghijklmnopqrstuvwxyz123456 ",
+            "AKIAIOSFODNN7EXAMPLE ",
+            "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD ",
+            "xoxb-123456789012-1234567890123-AbCdEfGhIjKl ",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIz ",
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY----- ",
+            "password: Hunter2! ",
+            "pa\u{017F}\u{017F}word = p@ssw0rd ",
+            "PIN is 9876 ",
+            "IBAN GB82 WEST 1234 5698 7654 32 ",
+            "123-45-6789 ",
+            "000-12-3456 ",
+            "alice.bob+tag@sub.example.co.uk ",
+            "acct # 0039-2861-7492 ",
+            "bank account is 1234567890 ",
+            "passport YA9237\u{212A}12 ",
+            "pa\u{017F}\u{017F}port: AB123456 ",
+            "driver'\u{017F} licen\u{017F}e D63572849 ",
+            "4242 4242 4242 4242 ",
+            "+1 (415) 555-0132 ",
+            "中文内容测试 99% ",
+            "random-symbols !@#$%^&*+=?~-_.: ",
+        ];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..2_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let count = ((state >> 32) as usize % 6) + 1;
+            let mut s = String::new();
+            for _ in 0..count {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let idx = (state >> 40) as usize % fragments.len();
+                s.push_str(fragments[idx]);
+                if (state & 7) == 0 {
+                    // Inject random ASCII chars
+                    for shift in [8, 16, 24, 32] {
+                        let ch = (((state >> shift) as u8) % 95 + 32) as char;
+                        s.push(ch);
+                    }
+                }
+            }
+            let fast = mask(&s);
+            let full = mask_with_flags(&s, u16::MAX);
+            assert_eq!(fast, full, "differential mismatch on input: {s:?}");
+        }
+    }
+
+    #[test]
+    fn test_mask_n_1_10_100_scaling_benchmark() {
+        let _ = patterns();
+        let max_n = if cfg!(debug_assertions) { 1_000 } else { 10_000 };
+        for n in [100usize, 1_000, max_n] {
+            let docs: Vec<String> = (0..n)
+                .map(|i| {
+                    if i % 50 == 0 {
+                        format!(
+                            "Incident #{i}: contact oncall.eng{i}@mnemon.dev or rotate key sk-abcdefghijklmnopqrstuvwxyz123456 immediately."
+                        )
+                    } else {
+                        format!(
+                            "Architecture note #{i}: SQLite WAL synchronous=NORMAL with incremental O(Delta) derived index and 2026-10-18 snapshot digest."
+                        )
+                    }
+                })
+                .collect();
+
+            let t_fast = std::time::Instant::now();
+            let mut fast_hits = 0usize;
+            for d in &docs {
+                let (_, m) = mask(d);
+                fast_hits += m.len();
+            }
+            let fast_us = t_fast.elapsed().as_nanos() as f64 / 1_000.0;
+
+            let t_full = std::time::Instant::now();
+            let mut full_hits = 0usize;
+            for d in &docs {
+                let (_, m) = mask_with_flags(d, u16::MAX);
+                full_hits += m.len();
+            }
+            let full_us = t_full.elapsed().as_nanos() as f64 / 1_000.0;
+            assert_eq!(fast_hits, full_hits);
+            eprintln!(
+                "[perf-hz-store mask N={n:>5}] fast_prefilter={fast_us:.1}us | full_10_regex={full_us:.1}us | speedup={:.1}x",
+                full_us / fast_us.max(0.1)
+            );
+        }
     }
 }

@@ -120,17 +120,19 @@ fn layer_candidates(
     near_values: &[usize],
 ) -> (Vec<String>, Vec<String>) {
     let mut topics = lit.threads.clone();
+    let mut topic_set: HashSet<String> = topics.iter().cloned().collect();
     let mut values = lit.values.clone();
+    let mut value_set: HashSet<String> = values.iter().cloned().collect();
     for &i in near_threads {
         if let Some(tid) = thread_ids.get(i) {
-            if !topics.contains(tid) {
+            if topic_set.insert(tid.clone()) {
                 topics.push(tid.clone());
             }
         }
     }
     for &i in near_values {
         if let Some(k) = keys.get(i) {
-            if !values.contains(k) {
+            if value_set.insert(k.clone()) {
                 values.push(k.clone());
             }
         }
@@ -148,6 +150,11 @@ fn rank_directive_indices(
     if n <= 1 {
         return (0..n).collect();
     }
+    let focus_lower: Vec<String> = focus_titles
+        .iter()
+        .map(|ft| ft.trim().to_lowercase())
+        .filter(|ft_lower| ft_lower.chars().count() >= 3)
+        .collect();
     let has_overlap = |ids: &[String], set: &HashSet<String>| ids.iter().any(|id| set.contains(id));
     struct ScoredDirective<'a> {
         idx: usize,
@@ -165,11 +172,10 @@ fn rank_directive_indices(
             } else if has_overlap(&d.records, lit_records) {
                 prio += 10;
             }
-            if prio < 20 && !focus_titles.is_empty() {
+            if prio < 20 && !focus_lower.is_empty() {
                 let text_lower = d.text.to_lowercase();
-                for ft in focus_titles {
-                    let ft_lower = ft.trim().to_lowercase();
-                    if ft_lower.chars().count() >= 3 && text_lower.contains(&ft_lower) {
+                for ft_lower in &focus_lower {
+                    if text_lower.contains(ft_lower.as_str()) {
                         prio += 15;
                         break;
                     }
@@ -240,13 +246,18 @@ fn compose_layer(
         });
     };
 
+    let thread_titles: HashMap<&str, &str> = m
+        .threads
+        .iter()
+        .map(|t| (t.id.as_str(), t.title.as_str()))
+        .collect();
     let mut focus_recs = HashSet::new();
     let mut lit_recs = HashSet::new();
     let mut focus_titles = Vec::new();
     for (idx, tid) in thread_order.iter().enumerate() {
         if idx < 4 {
-            if let Some(t) = m.threads.iter().find(|t| &t.id == tid) {
-                focus_titles.push(t.title.clone());
+            if let Some(&title) = thread_titles.get(tid.as_str()) {
+                focus_titles.push(title.to_string());
             }
             if let Some(evs) = by.get(tid) {
                 for &ei in evs {
@@ -358,6 +369,7 @@ fn compose_layer(
     }
 
     let event_line = |i: usize| format!("\n- {}: {}", m.events[i].date, m.events[i].text);
+    let event_line_len = |i: usize| 5 + js_len(&m.events[i].date) + js_len(&m.events[i].text);
     let mut timelines = String::new();
     let mut tl_linked = Vec::new();
     let mut tl_items = Vec::new();
@@ -367,11 +379,9 @@ fn compose_layer(
         if room < LAYER_THREAD_FLOOR {
             break;
         }
-        let name = m
-            .threads
-            .iter()
-            .find(|t| &t.id == id)
-            .map(|t| t.title.as_str())
+        let name = thread_titles
+            .get(id.as_str())
+            .copied()
             .unwrap_or(id.as_str());
         let title = texts.text("view.thread.heading", &[("title", name)]);
         let Some(events) = by.get(id) else {
@@ -379,7 +389,7 @@ fn compose_layer(
         };
         let mut used = js_len(&title);
         for &i in events {
-            used += js_len(&event_line(i));
+            used += event_line_len(i);
         }
         let chosen: Vec<usize> = if used > room {
             let mut order = Vec::with_capacity(events.len());
@@ -396,7 +406,7 @@ fn compose_layer(
             used = js_len(&title);
             let mut pick = HashSet::new();
             for i in order {
-                let n = js_len(&event_line(i));
+                let n = event_line_len(i);
                 if used + n <= room {
                     pick.insert(i);
                     used += n;

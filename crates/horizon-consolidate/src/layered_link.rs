@@ -1,7 +1,7 @@
 use crate::compose::{clone_memory, compare_dates, sort_and_dedup_memory};
 use crate::engine::{thread_text, ConsolidateResult, Engine};
 use crate::fold::{bm25_top, lexical_tokens, same_directive, BM25Index};
-use crate::interactions::turn_support;
+use crate::interactions::turn_support_for_batch;
 use crate::layered::{outage_error, parse_timeline_memory_json, FoldJob};
 use crate::{CallContext, ConsolidateError};
 use horizon_llm::{
@@ -11,8 +11,8 @@ use horizon_safety::{
     author_excerpt, js_len, probability_order, stringify_json, Usage, SIMPLE_LISTING,
 };
 use horizon_store::{
-    current_fact_index, event_threads, normalize_fact_value_chain, vector_dot, FactValue,
-    PendingRecord, Scope, Thread, TimelineMemory, TimelineState,
+    current_fact_index, event_threads, normalize_fact_value_chain, vector_dot, FactValue, Scope,
+    Thread, TimelineMemory, TimelineState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -459,9 +459,9 @@ impl Linker<'_> {
         result: &mut ConsolidateResult,
         parts: Option<&HashMap<String, usize>>,
     ) -> Result<(TimelineMemory, LinkCounts), ConsolidateError> {
-        let m = state.memory.clone();
+        let m = &state.memory;
         let (new_threads, new_events) = event_threads(batch);
-        let (old_threads, old_events) = event_threads(&m);
+        let (old_threads, old_events) = event_threads(m);
         let mut titles = HashMap::new();
         let mut fresh_meta = HashMap::new();
         for t in &batch.threads {
@@ -504,11 +504,11 @@ impl Linker<'_> {
         for id in &old_threads {
             let evs = old_events.get(id).map(|v| v.as_slice()).unwrap_or(&[]);
             let title = old_titles.get(id).map(|s| s.as_str()).unwrap_or("");
-            let text = thread_text(&self.texts, title, &m, evs);
+            let text = thread_text(&self.texts, title, m, evs);
             let meta = old_meta.get(id).cloned().unwrap_or_default();
             cands.push(LinkItem {
                 id: id.clone(),
-                text: self.link_context(&meta, &m, evs, &text),
+                text: self.link_context(&meta, m, evs, &text),
             });
             thread_docs.push(text);
         }
@@ -617,9 +617,10 @@ impl Linker<'_> {
                     &old_threads,
                     &old_titles,
                     batch,
-                    &m,
+                    m,
                 );
-            } else if let Err(err) = self.judge(ctx, job, &news, &cands, &mut pairs, state, result)
+            } else if let Err(err) =
+                self.judge(ctx, job, &news, &cands, &mut pairs, &mut state.usage, result)
             {
                 if ctx.is_cancelled()
                     || err.is_step_aborted()
@@ -635,12 +636,12 @@ impl Linker<'_> {
                     &old_threads,
                     &old_titles,
                     batch,
-                    &m,
+                    m,
                 );
             }
         }
 
-        let mut out = clone_memory(&m);
+        let mut out = clone_memory(m);
         let mut thread_of: HashMap<String, String> = HashMap::new();
         let mut founders: HashMap<usize, Thread> = HashMap::new();
 
@@ -730,12 +731,7 @@ impl Linker<'_> {
             out.events.push(nev);
         }
 
-        let records_map: HashMap<String, PendingRecord> = state
-            .pending
-            .iter()
-            .map(|r| (r.id.clone(), r.clone()))
-            .collect();
-        let support = turn_support(&batch.events, &records_map, &thread_of);
+        let support = turn_support_for_batch(batch, &state.pending, &thread_of);
 
         for (j, key) in batch.fact_order.iter().enumerate() {
             let mut values = batch.facts.get(key).cloned().unwrap_or_default();
@@ -804,8 +800,8 @@ impl Linker<'_> {
     ) -> Result<(bool, usize, usize, usize, ConsolidateResult), (ConsolidateError, ConsolidateResult)>
     {
         let mut res = ConsolidateResult::default();
-        let m = state.memory.clone();
-        let (all_threads, events_by_thread) = event_threads(&m);
+        let m = &state.memory;
+        let (all_threads, events_by_thread) = event_threads(m);
         let mut thread_by_id = HashMap::new();
         for t in &m.threads {
             thread_by_id.insert(t.id.clone(), t.clone());
@@ -860,10 +856,10 @@ impl Linker<'_> {
         for tid in &batch_thread_ids {
             let evs = events_by_thread.get(tid).unwrap();
             let th = thread_by_id.get(tid).unwrap();
-            let txt = thread_text(&self.texts, &th.title, &m, evs);
+            let txt = thread_text(&self.texts, &th.title, m, evs);
             news.push(LinkItem {
                 id: format!("n{}", news.len() + 1),
-                text: self.link_context(th, &m, evs, &txt),
+                text: self.link_context(th, m, evs, &txt),
             });
             thread_queries.push(txt);
         }
@@ -910,10 +906,10 @@ impl Linker<'_> {
         for tid in &cand_thread_ids {
             let evs = events_by_thread.get(tid).unwrap();
             let th = thread_by_id.get(tid).unwrap();
-            let txt = thread_text(&self.texts, &th.title, &m, evs);
+            let txt = thread_text(&self.texts, &th.title, m, evs);
             cands.push(LinkItem {
                 id: tid.clone(),
-                text: self.link_context(th, &m, evs, &txt),
+                text: self.link_context(th, m, evs, &txt),
             });
             thread_docs.push(txt);
         }
@@ -981,7 +977,9 @@ impl Linker<'_> {
         if pairs.is_empty() {
             return Ok((false, 0, 0, 0, res));
         }
-        if let Err(err) = self.judge(ctx, job, &news, &cands, &mut pairs, state, &mut res) {
+        if let Err(err) =
+            self.judge(ctx, job, &news, &cands, &mut pairs, &mut state.usage, &mut res)
+        {
             return Err((err, res));
         }
 
@@ -989,7 +987,7 @@ impl Linker<'_> {
         let mut threads_merged = 0usize;
         let mut keys_merged = 0usize;
         let mut conflicts_found = 0usize;
-        let mut next = clone_memory(&m);
+        let mut next = clone_memory(m);
 
         let mut merge_thread_into = HashMap::new();
         for (i, btid) in batch_thread_ids.iter().enumerate() {
@@ -1158,13 +1156,20 @@ impl Linker<'_> {
         news: &[LinkItem],
         cands: &[LinkItem],
         pairs: &mut [LinkPair],
-        state: &mut TimelineState,
+        state_usage: &mut Usage,
         result: &mut ConsolidateResult,
     ) -> Result<(), ConsolidateError> {
         let limit = judge_question_limit(self.engine.models.judge.as_deref());
         let calls = pack_links(&self.texts, news, cands, pairs, limit);
         for call in calls {
-            let answers = self.decide(ctx, job, &call.state, &call.questions, state, result)?;
+            let answers = self.decide(
+                ctx,
+                job,
+                &call.state,
+                &call.questions,
+                state_usage,
+                result,
+            )?;
             for (j, &pair_idx) in call.pair_indices.iter().enumerate() {
                 let p = &mut pairs[pair_idx];
                 match p.kind {
@@ -1190,7 +1195,7 @@ impl Linker<'_> {
         job: &FoldJob,
         s: &LinkState,
         questions: &BTreeMap<String, Question>,
-        state: &mut TimelineState,
+        state_usage: &mut Usage,
         result: &mut ConsolidateResult,
     ) -> Result<HashMap<String, f64>, ConsolidateError> {
         let judge = self.engine.models.judge.as_ref().ok_or_else(|| {
@@ -1205,7 +1210,7 @@ impl Linker<'_> {
             Ok((answers, usage)) => {
                 job.answer();
                 result.usage.add(usage);
-                state.usage.add(usage);
+                state_usage.add(usage);
                 result
                     .link_usage
                     .get_or_insert_with(Usage::default)

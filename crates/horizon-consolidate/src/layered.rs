@@ -834,7 +834,9 @@ impl Engine {
                 }
             };
 
+            let prev_memory = std::mem::take(&mut state.memory);
             let mut candidate = state.clone();
+            state.memory = prev_memory;
             let mut candidate_result = result.clone();
             apply_linked(
                 &mut candidate,

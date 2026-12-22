@@ -1,10 +1,11 @@
 use crate::bm25::{
-    contains_any_han_rune, lower_text, scan_all_tokens, visit_lexical_tokens_unordered,
+    contains_any_han_rune, lower_text, scan_all_tokens,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::jslog::js_log;
 use crate::query_index::{
-    candidates, search_key, ActiveRuntime, QueryCache, QueryDoc, QuerySelection, WorkerSignal,
+    candidates, scope_filter_key, search_key, ActiveRuntime, CommitDelta, QueryCache, QueryDoc,
+    QuerySelection, WorkerSignal,
 };
 use crate::schema::{
     open_records_conn, open_unified_reader_conn, resolve_revision, ConnPool, RuntimeHandle, Store,
@@ -385,6 +386,7 @@ pub(crate) struct LexicalDoc {
     pub search_text: String,
     pub terms: Mutex<Vec<TermCount>>,
     pub length: usize,
+    pub doc_ref: Option<QueryDoc>,
 }
 
 impl Clone for LexicalDoc {
@@ -394,6 +396,7 @@ impl Clone for LexicalDoc {
             search_text: self.search_text.clone(),
             terms: Mutex::new(self.terms.lock().clone()),
             length: self.length,
+            doc_ref: self.doc_ref.clone(),
         }
     }
 }
@@ -405,6 +408,7 @@ impl LexicalDoc {
             search_text: String::new(),
             terms: Mutex::new(Vec::new()),
             length,
+            doc_ref: None,
         }
     }
 }
@@ -415,9 +419,33 @@ pub(crate) struct Posting {
     pub count: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
+struct DocRefHit {
+    doc: u32,
+    score: f64,
+}
+
+#[derive(Default)]
+struct LexicalScratch {
+    stamp: Vec<u32>,
+    scores: Vec<f64>,
+    scaled: Vec<f64>,
+    touched: Vec<u32>,
+    gen: u32,
+}
+
+thread_local! {
+    static LEXICAL_SCRATCH: std::cell::RefCell<LexicalScratch> =
+        std::cell::RefCell::new(LexicalScratch::default());
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct LexicalIndex {
     pub docs: Vec<LexicalDoc>,
+    pub lengths: Vec<u32>,
+    pub alive: Option<Vec<bool>>,
+    pub tombstones: usize,
+    pub id_to_slot: HashMap<String, u32>,
     pub df: Arc<HashMap<String, usize>>,
     pub total: usize,
     pub n: usize,
@@ -426,8 +454,15 @@ pub(crate) struct LexicalIndex {
 }
 
 impl LexicalIndex {
+    #[inline]
+    fn is_slot_alive(&self, slot: usize) -> bool {
+        self.alive.as_ref().is_none_or(|a| a.get(slot).copied().unwrap_or(false))
+    }
+
     pub fn new_from_docs(records: &[QueryDoc]) -> Self {
         let mut docs = Vec::with_capacity(records.len());
+        let mut lengths = Vec::with_capacity(records.len());
+        let mut id_to_slot = HashMap::with_capacity(records.len());
         let mut df: HashMap<String, usize> =
             HashMap::with_capacity((records.len() * 8 + 8).min(8192));
         let mut postings: HashMap<String, Vec<Posting>> =
@@ -436,41 +471,49 @@ impl LexicalIndex {
 
         for (i, r) in records.iter().enumerate() {
             let doc_id = i as u32;
-            let length = visit_lexical_tokens_unordered(&r.search_text, false, |token| {
-                if let Some(list) = postings.get_mut(token) {
-                    if let Some(last) = list.last_mut() {
-                        if last.doc == doc_id {
-                            last.count += 1;
-                            return;
-                        }
-                    }
+            let pre = r.lexical_terms();
+            let length = pre.length as usize;
+            for (tok, count) in pre.terms.iter() {
+                let tok_str: &str = tok.as_ref();
+                if let Some(list) = postings.get_mut(tok_str) {
                     list.push(Posting {
                         doc: doc_id,
-                        count: 1,
+                        count: *count,
                     });
-                    *df.entry(token.to_string()).or_insert(0) += 1;
+                    if let Some(d) = df.get_mut(tok_str) {
+                        *d += 1;
+                    } else {
+                        df.insert(tok_str.to_string(), 1);
+                    }
                 } else {
                     postings.insert(
-                        token.to_string(),
+                        tok_str.to_string(),
                         vec![Posting {
                             doc: doc_id,
-                            count: 1,
+                            count: *count,
                         }],
                     );
-                    df.insert(token.to_string(), 1);
+                    df.insert(tok_str.to_string(), 1);
                 }
-            });
+            }
+            id_to_slot.insert(r.id.clone(), doc_id);
+            lengths.push(pre.length);
             docs.push(LexicalDoc {
                 id: r.id.clone(),
-                search_text: r.search_text.clone(),
+                search_text: String::new(),
                 terms: Mutex::new(Vec::new()),
                 length,
+                doc_ref: Some(r.clone()),
             });
             total += length;
         }
 
         Self {
             docs,
+            lengths,
+            alive: None,
+            tombstones: 0,
+            id_to_slot,
             df: Arc::new(df),
             total,
             n: records.len(),
@@ -479,16 +522,143 @@ impl LexicalIndex {
         }
     }
 
+    pub fn advance_with_deltas(&mut self, deltas: &[CommitDelta], req: &QueryRequest) -> bool {
+        if self.postings.is_none() || !self.parts.is_empty() {
+            return false;
+        }
+        for delta in deltas {
+            for removed_id in &delta.removed_ids {
+                if let Some(slot_u32) = self.id_to_slot.remove(removed_id) {
+                    let slot = slot_u32 as usize;
+                    if self.alive.is_none() {
+                        self.alive = Some(vec![true; self.docs.len()]);
+                    }
+                    if let Some(ref mut alive_vec) = self.alive {
+                        if !alive_vec[slot] {
+                            continue;
+                        }
+                        alive_vec[slot] = false;
+                    }
+                    self.tombstones += 1;
+                    self.n = self.n.saturating_sub(1);
+                    let len = self
+                        .lengths
+                        .get(slot)
+                        .copied()
+                        .map(|l| l as usize)
+                        .unwrap_or_else(|| self.docs[slot].length);
+                    self.total = self.total.saturating_sub(len);
+                    if let Some(ref dref) = self.docs[slot].doc_ref {
+                        let df_mut = Arc::make_mut(&mut self.df);
+                        for (tok, _) in dref.lexical_terms().terms.iter() {
+                            let tok_s: &str = tok.as_ref();
+                            if let Some(cnt) = df_mut.get_mut(tok_s) {
+                                *cnt = cnt.saturating_sub(1);
+                                if *cnt == 0 {
+                                    df_mut.remove(tok_s);
+                                }
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            }
+
+            let matching = candidates(&delta.upserted_docs, req, None, "", true);
+            if !matching.is_empty() {
+                let df_mut = Arc::make_mut(&mut self.df);
+                let postings_mut = self.postings.as_mut().expect("postings present");
+                for r in matching {
+                    if (self.docs.len() as u64) >= (u32::MAX as u64) {
+                        return false;
+                    }
+                    if let Some(prev_slot_u32) = self.id_to_slot.remove(&r.id) {
+                        // Defensive: in case upserted doc replaced an active slot not listed in removed_ids
+                        let slot = prev_slot_u32 as usize;
+                        if self.alive.is_none() {
+                            self.alive = Some(vec![true; self.docs.len()]);
+                        }
+                        if let Some(ref mut alive_vec) = self.alive {
+                            if alive_vec[slot] {
+                                alive_vec[slot] = false;
+                                self.tombstones += 1;
+                                self.n = self.n.saturating_sub(1);
+                                self.total =
+                                    self.total.saturating_sub(self.lengths[slot] as usize);
+                                if let Some(ref dref) = self.docs[slot].doc_ref {
+                                    for (tok, _) in dref.lexical_terms().terms.iter() {
+                                        let tok_s: &str = tok.as_ref();
+                                        if let Some(cnt) = df_mut.get_mut(tok_s) {
+                                            *cnt = cnt.saturating_sub(1);
+                                            if *cnt == 0 {
+                                                df_mut.remove(tok_s);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let slot = self.docs.len() as u32;
+                    let pre_length = {
+                        let pre = r.lexical_terms();
+                        for (tok, count) in pre.terms.iter() {
+                            let tok_str: &str = tok.as_ref();
+                            if let Some(list) = postings_mut.get_mut(tok_str) {
+                                list.push(Posting {
+                                    doc: slot,
+                                    count: *count,
+                                });
+                            } else {
+                                postings_mut.insert(
+                                    tok_str.to_string(),
+                                    vec![Posting {
+                                        doc: slot,
+                                        count: *count,
+                                    }],
+                                );
+                            }
+                            *df_mut.entry(tok_str.to_string()).or_insert(0) += 1;
+                        }
+                        pre.length
+                    };
+                    self.id_to_slot.insert(r.id.clone(), slot);
+                    self.lengths.push(pre_length);
+                    if let Some(ref mut alive_vec) = self.alive {
+                        alive_vec.push(true);
+                    }
+                    self.docs.push(LexicalDoc {
+                        id: r.id.clone(),
+                        search_text: String::new(),
+                        terms: Mutex::new(Vec::new()),
+                        length: pre_length as usize,
+                        doc_ref: Some(r),
+                    });
+                    self.total += pre_length as usize;
+                    self.n += 1;
+                }
+            }
+        }
+        !(self.tombstones > self.n && self.tombstones > 256)
+    }
+
     #[cfg(test)]
     pub fn search(&self, query: &str) -> Vec<String> {
         self.search_n(query, self.n)
     }
 
     pub fn search_n(&self, query: &str, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if self.postings.is_some() {
+            return self.search_postings_top_k(query, limit);
+        }
         rank(self.hits(query), limit)
     }
 
-    pub fn hits(&self, query: &str) -> Vec<Scored> {
+    fn unique_query_terms(query: &str) -> Vec<String> {
         let q_tokens = tokens(query);
         let mut terms = Vec::with_capacity(q_tokens.len());
         let mut seen = HashSet::with_capacity(q_tokens.len());
@@ -497,6 +667,144 @@ impl LexicalIndex {
                 terms.push(t);
             }
         }
+        terms
+    }
+
+    fn search_postings_top_k(&self, query: &str, limit: usize) -> Vec<String> {
+        let terms = Self::unique_query_terms(query);
+        if terms.is_empty() || self.docs.is_empty() {
+            return Vec::new();
+        }
+        let Some(postings) = &self.postings else {
+            return Vec::new();
+        };
+        let n = self.n as f64;
+        let average = if n > 0.0 {
+            self.total as f64 / n
+        } else {
+            1.0
+        };
+
+        let mut raw_hits: Vec<DocRefHit> = LEXICAL_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let num_slots = self.docs.len();
+            if sc.stamp.len() < num_slots {
+                sc.stamp.resize(num_slots, 0);
+                sc.scores.resize(num_slots, 0.0);
+                sc.scaled.resize(num_slots, 0.0);
+            }
+            sc.gen = sc.gen.wrapping_add(1);
+            if sc.gen == 0 {
+                sc.stamp.fill(0);
+                sc.gen = 1;
+            }
+            let gen = sc.gen;
+            sc.touched.clear();
+            let alive_slice = self.alive.as_deref();
+            let has_lengths = self.lengths.len() == num_slots;
+
+            for token in &terms {
+                let Some(list) = postings.get(token) else {
+                    continue;
+                };
+                if list.is_empty() {
+                    continue;
+                }
+                let df = self.df.get(token).copied().unwrap_or(0) as f64;
+                let idf = js_log(1.0 + (n - df + 0.5) / (df + 0.5));
+                for p in list {
+                    let idx = p.doc as usize;
+                    if let Some(al) = alive_slice {
+                        if !al[idx] {
+                            continue;
+                        }
+                    }
+                    let tf = p.count as f64;
+                    let doc_scaled = if sc.stamp[idx] == gen {
+                        sc.scaled[idx]
+                    } else {
+                        sc.stamp[idx] = gen;
+                        let len_f = if has_lengths {
+                            self.lengths[idx] as f64
+                        } else {
+                            self.docs[idx].length as f64
+                        };
+                        let s = 1.2 * (0.25 + 0.75 * len_f / average);
+                        sc.scaled[idx] = s;
+                        sc.scores[idx] = 0.0;
+                        sc.touched.push(p.doc);
+                        s
+                    };
+                    sc.scores[idx] += idf * (tf * 2.2) / (tf + doc_scaled);
+                }
+            }
+
+            let mut out = Vec::with_capacity(sc.touched.len());
+            for &doc_u32 in &sc.touched {
+                let score = sc.scores[doc_u32 as usize];
+                if score > 0.0 {
+                    out.push(DocRefHit { doc: doc_u32, score });
+                }
+            }
+            out
+        });
+
+        if raw_hits.is_empty() {
+            return Vec::new();
+        }
+
+        let cmp_hit = |a: &DocRefHit, b: &DocRefHit| -> Ordering {
+            if a.score == b.score {
+                self.docs[a.doc as usize].id.cmp(&self.docs[b.doc as usize].id)
+            } else if a.score > b.score {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        };
+
+        if raw_hits.len() > limit {
+            fn sift_down<F: Fn(&DocRefHit, &DocRefHit) -> Ordering>(
+                heap: &mut [DocRefHit],
+                mut root: usize,
+                cmp: &F,
+            ) {
+                loop {
+                    let mut child = 2 * root + 1;
+                    if child >= heap.len() {
+                        return;
+                    }
+                    if child + 1 < heap.len() && cmp(&heap[child + 1], &heap[child]).is_gt() {
+                        child += 1;
+                    }
+                    if cmp(&heap[root], &heap[child]).is_ge() {
+                        return;
+                    }
+                    heap.swap(root, child);
+                    root = child;
+                }
+            }
+            for i in (0..limit / 2).rev() {
+                sift_down(&mut raw_hits[..limit], i, &cmp_hit);
+            }
+            for idx in limit..raw_hits.len() {
+                let cand = raw_hits[idx];
+                if cmp_hit(&cand, &raw_hits[0]).is_lt() {
+                    raw_hits[0] = cand;
+                    sift_down(&mut raw_hits[..limit], 0, &cmp_hit);
+                }
+            }
+            raw_hits.truncate(limit);
+        }
+        raw_hits.sort_by(&cmp_hit);
+        raw_hits
+            .into_iter()
+            .map(|h| self.docs[h.doc as usize].id.clone())
+            .collect()
+    }
+
+    pub fn hits(&self, query: &str) -> Vec<Scored> {
+        let terms = Self::unique_query_terms(query);
         if terms.is_empty() {
             return Vec::new();
         }
@@ -550,72 +858,74 @@ impl LexicalIndex {
         let Some(postings) = &self.postings else {
             return;
         };
-        let potential = self.potential_hits(terms);
-        if potential == 0 {
+        if self.docs.is_empty() {
             return;
         }
-        if potential < self.docs.len() / 8 {
-            self.append_sparse_scores(hits, terms, n, average, df_counts, potential, postings);
-            return;
-        }
-        let mut scores = vec![0.0f64; self.docs.len()];
-        let scaled: Vec<f64> = self
-            .docs
-            .iter()
-            .map(|doc| 1.2 * (0.25 + 0.75 * (doc.length as f64) / average))
-            .collect();
-        for token in terms {
-            let df = df_counts.get(token).copied().unwrap_or(0) as f64;
-            let idf = js_log(1.0 + (n - df + 0.5) / (df + 0.5));
-            if let Some(list) = postings.get(token) {
-                for p in list {
-                    let tf = p.count as f64;
-                    scores[p.doc as usize] += idf * (tf * 2.2) / (tf + scaled[p.doc as usize]);
-                }
+        LEXICAL_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let num_slots = self.docs.len();
+            if sc.stamp.len() < num_slots {
+                sc.stamp.resize(num_slots, 0);
+                sc.scores.resize(num_slots, 0.0);
+                sc.scaled.resize(num_slots, 0.0);
             }
-        }
-        for (i, score) in scores.into_iter().enumerate() {
-            if score > 0.0 {
-                hits.push(Scored {
-                    id: self.docs[i].id.clone(),
-                    score,
-                });
+            sc.gen = sc.gen.wrapping_add(1);
+            if sc.gen == 0 {
+                sc.stamp.fill(0);
+                sc.gen = 1;
             }
-        }
-    }
+            let gen = sc.gen;
+            sc.touched.clear();
+            let alive_slice = self.alive.as_deref();
+            let has_lengths = self.lengths.len() == num_slots;
 
-    #[allow(clippy::too_many_arguments)]
-    fn append_sparse_scores(
-        &self,
-        hits: &mut Vec<Scored>,
-        terms: &[String],
-        n: f64,
-        average: f64,
-        df_counts: &HashMap<String, usize>,
-        capacity: usize,
-        postings: &HashMap<String, Vec<Posting>>,
-    ) {
-        let mut scores: HashMap<u32, f64> = HashMap::with_capacity(capacity);
-        for token in terms {
-            let df = df_counts.get(token).copied().unwrap_or(0) as f64;
-            let idf = js_log(1.0 + (n - df + 0.5) / (df + 0.5));
-            if let Some(list) = postings.get(token) {
+            for token in terms {
+                let Some(list) = postings.get(token) else {
+                    continue;
+                };
+                if list.is_empty() {
+                    continue;
+                }
+                let df = df_counts.get(token).copied().unwrap_or(0) as f64;
+                let idf = js_log(1.0 + (n - df + 0.5) / (df + 0.5));
                 for p in list {
+                    let idx = p.doc as usize;
+                    if let Some(al) = alive_slice {
+                        if !al[idx] {
+                            continue;
+                        }
+                    }
                     let tf = p.count as f64;
-                    let scaled =
-                        1.2 * (0.25 + 0.75 * (self.docs[p.doc as usize].length as f64) / average);
-                    *scores.entry(p.doc).or_insert(0.0) += idf * (tf * 2.2) / (tf + scaled);
+                    let doc_scaled = if sc.stamp[idx] == gen {
+                        sc.scaled[idx]
+                    } else {
+                        sc.stamp[idx] = gen;
+                        let len_f = if has_lengths {
+                            self.lengths[idx] as f64
+                        } else {
+                            self.docs[idx].length as f64
+                        };
+                        let s = 1.2 * (0.25 + 0.75 * len_f / average);
+                        sc.scaled[idx] = s;
+                        sc.scores[idx] = 0.0;
+                        sc.touched.push(p.doc);
+                        s
+                    };
+                    sc.scores[idx] += idf * (tf * 2.2) / (tf + doc_scaled);
                 }
             }
-        }
-        for (pos, score) in scores {
-            if score > 0.0 {
-                hits.push(Scored {
-                    id: self.docs[pos as usize].id.clone(),
-                    score,
-                });
+
+            for &doc_u32 in &sc.touched {
+                let idx = doc_u32 as usize;
+                let score = sc.scores[idx];
+                if score > 0.0 {
+                    hits.push(Scored {
+                        id: self.docs[idx].id.clone(),
+                        score,
+                    });
+                }
             }
-        }
+        });
     }
 
     pub fn feedback(&self, ids: &[String], query: &str) -> Vec<String> {
@@ -623,13 +933,24 @@ impl LexicalIndex {
             return Vec::new();
         }
         let exclude: HashSet<String> = tokens(query).into_iter().collect();
-        let wanted: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
         let mut docs_map: HashMap<&str, &LexicalDoc> = HashMap::with_capacity(ids.len());
-        for doc in &self.docs {
-            if wanted.contains(doc.id.as_str()) {
-                docs_map.insert(doc.id.as_str(), doc);
-                if docs_map.len() == wanted.len() {
-                    break;
+        if !self.id_to_slot.is_empty() {
+            for id in ids {
+                if let Some(&slot) = self.id_to_slot.get(id.as_str()) {
+                    let idx = slot as usize;
+                    if self.is_slot_alive(idx) {
+                        docs_map.insert(self.docs[idx].id.as_str(), &self.docs[idx]);
+                    }
+                }
+            }
+        } else {
+            let wanted: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+            for (idx, doc) in self.docs.iter().enumerate() {
+                if self.is_slot_alive(idx) && wanted.contains(doc.id.as_str()) {
+                    docs_map.insert(doc.id.as_str(), doc);
+                    if docs_map.len() == wanted.len() {
+                        break;
+                    }
                 }
             }
         }
@@ -641,6 +962,21 @@ impl LexicalIndex {
             let Some(&doc) = docs_map.get(id.as_str()) else {
                 continue;
             };
+            if let Some(ref dref) = doc.doc_ref {
+                for (tok_box, count) in dref.lexical_terms().terms.iter() {
+                    let token: &str = tok_box.as_ref();
+                    if !feedback_token(token, &exclude) {
+                        continue;
+                    }
+                    if !scores.contains_key(token) {
+                        order.push(token.to_string());
+                    }
+                    let df = self.df.get(token).copied().unwrap_or(0) as f64;
+                    let add = (*count as f64) * js_log(1.0 + (self.n as f64) / (df + 0.5));
+                    *scores.entry(token.to_string()).or_insert(0.0) += add;
+                }
+                continue;
+            }
             let mut terms_guard = doc.terms.lock();
             if terms_guard.is_empty() && !doc.search_text.is_empty() {
                 let tok_buf = scan_all_tokens(&doc.search_text, false);
@@ -782,6 +1118,7 @@ impl Store {
         };
 
         let cache = Arc::new(QueryCache::new());
+        self.index_state.clear_fallback_cache();
         *self.runtime_readers.lock() = Some(Arc::clone(&readers));
         *self.index_state.cache.lock() = Some(Arc::clone(&cache));
 
@@ -897,6 +1234,7 @@ impl Store {
 
     pub(crate) fn on_before_close(&self) {
         self.stop_runtime(None);
+        self.index_state.clear_on_close();
     }
 
     pub fn catch_up_lexical(&self) -> StoreResult<()> {
@@ -910,16 +1248,14 @@ impl Store {
         if !self.fts || self.readonly {
             return Ok(());
         }
-        let mut changed = false;
+        let mut indexed_counts: Vec<(i64, i64)> = Vec::new();
         loop {
             let batch: Vec<(i64, String)> = {
                 let conn = self.read_conn()?;
-                let last: i64 = conn.query_row(
-                    "SELECT COALESCE(MAX(version_id),0) FROM lexical_documents",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let mut stmt = conn.prepare(
+                let last: i64 = conn
+                    .prepare_cached("SELECT COALESCE(MAX(version_id),0) FROM lexical_documents")?
+                    .query_row([], |r| r.get(0))?;
+                let mut stmt = conn.prepare_cached(
                     "SELECT rowid, search_text FROM record_versions WHERE rowid>?1 ORDER BY rowid LIMIT 512",
                 )?;
                 let mut rows = stmt.query(params![last])?;
@@ -932,7 +1268,8 @@ impl Store {
             if batch.is_empty() {
                 break;
             }
-            let mut prepared_batch: Vec<(i64, String, i64)> = Vec::with_capacity(batch.len());
+            let batch_len = batch.len();
+            let mut prepared_batch: Vec<(i64, String, i64)> = Vec::with_capacity(batch_len);
             for (version_id, search_text) in batch {
                 let toks = tokens(&search_text);
                 let mut token_count = toks.len() as i64;
@@ -943,20 +1280,16 @@ impl Store {
                 prepared_batch.push((version_id, joined, token_count));
             }
             self.save_lexical(&prepared_batch)?;
-            changed = true;
+            for &(version_id, _, token_count) in &prepared_batch {
+                indexed_counts.push((version_id, token_count));
+            }
+            if batch_len < 512 {
+                break;
+            }
         }
 
-        if changed {
-            if let Some(c) = self.cache() {
-                let mut st = c.mu.lock();
-                st.lexical_build += 1;
-                st.snapshot_hash.clear();
-                st.snapshot = None;
-                st.indexes.clear();
-                st.order.clear();
-                st.documents = 0;
-                st.clear_selections();
-            }
+        if !indexed_counts.is_empty() {
+            self.on_lexical_versions_indexed(&indexed_counts);
         }
         Ok(())
     }
@@ -966,9 +1299,9 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut docs_stmt =
-                tx.prepare("INSERT OR IGNORE INTO lexical_documents VALUES(?1,?2,?3)")?;
+                tx.prepare_cached("INSERT OR IGNORE INTO lexical_documents VALUES(?1,?2,?3)")?;
             let mut fts_stmt =
-                tx.prepare("INSERT INTO lexical_fts(rowid,tokens) VALUES(?1,?2)")?;
+                tx.prepare_cached("INSERT INTO lexical_fts(rowid,tokens) VALUES(?1,?2)")?;
             for (version_id, joined, token_count) in batch {
                 let n = docs_stmt.execute(params![version_id, joined, token_count])?;
                 if n == 0 {
@@ -983,6 +1316,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.db.ack_internal_conn_changes(&conn);
         Ok(())
     }
 
@@ -1011,6 +1345,10 @@ impl Store {
         if terms.is_empty() {
             return Ok(Some(Arc::new(LexicalIndex {
                 docs: Vec::new(),
+                lengths: Vec::new(),
+                alive: None,
+                tombstones: 0,
+                id_to_slot: HashMap::new(),
                 df: Arc::new(df),
                 total: v.total,
                 n: v.docs.len(),
@@ -1063,8 +1401,16 @@ impl Store {
             }
         })?;
 
+        let lengths: Vec<u32> = docs
+            .iter()
+            .map(|d| d.length.min(u32::MAX as usize) as u32)
+            .collect();
         Ok(Some(Arc::new(LexicalIndex {
             docs,
+            lengths,
+            alive: None,
+            tombstones: 0,
+            id_to_slot: HashMap::new(),
             df: Arc::new(df),
             total: v.total,
             n: v.docs.len(),
@@ -1101,6 +1447,10 @@ impl Store {
                     };
                     return Ok(Some(Arc::new(LexicalIndex {
                         docs: Vec::new(),
+                        lengths: Vec::new(),
+                        alive: None,
+                        tombstones: 0,
+                        id_to_slot: HashMap::new(),
                         df: Arc::clone(&prep.index.df),
                         total: v.total,
                         n: v.docs.len(),
@@ -1226,8 +1576,16 @@ impl Store {
             }
         }
 
+        let base_lengths: Vec<u32> = base_docs
+            .iter()
+            .map(|d| d.length.min(u32::MAX as usize) as u32)
+            .collect();
         let base = Arc::new(LexicalIndex {
             docs: base_docs,
+            lengths: base_lengths,
+            alive: None,
+            tombstones: 0,
+            id_to_slot: HashMap::new(),
             df: Arc::new(HashMap::new()),
             total: 0,
             n: 0,
@@ -1248,6 +1606,10 @@ impl Store {
 
         Ok(Some(Arc::new(LexicalIndex {
             docs: Vec::new(),
+            lengths: Vec::new(),
+            alive: None,
+            tombstones: 0,
+            id_to_slot: HashMap::new(),
             df: Arc::new(base_df),
             total: v.total,
             n: v.docs.len(),
@@ -1319,10 +1681,18 @@ impl Store {
 
         let df_arc = Arc::new(df);
         let prepared = subset.take().map(|(docs, remainder, positions)| {
+            let lengths: Vec<u32> = docs
+                .iter()
+                .map(|d| d.length.min(u32::MAX as usize) as u32)
+                .collect();
             Arc::new(PreparedLexical {
                 owner: Arc::clone(v),
                 index: Arc::new(LexicalIndex {
                     docs,
+                    lengths,
+                    alive: None,
+                    tombstones: 0,
+                    id_to_slot: HashMap::new(),
                     df: Arc::clone(&df_arc),
                     total: v.total,
                     n: v.docs.len(),
@@ -1390,36 +1760,67 @@ impl Store {
         derived_gen: &str,
         docs: &[QueryDoc],
     ) -> StoreResult<Arc<LexicalIndex>> {
-        let Some(c) = self.cache() else {
-            return Ok(Arc::new(LexicalIndex::new_from_docs(docs)));
-        };
-        let current = {
+        let active_cache = self.effective_lexical_and_derived_cache();
+        let (cur_rev, current) = {
             let conn = self.read_conn()?;
-            resolve_revision(&conn, "")?.1
+            resolve_revision(&conn, "")?
         };
         let key = search_key(hash, req, derived_gen);
+        let scope_fk = scope_filter_key(req, derived_gen);
+
+        let mut prev_candidate: Option<(i64, String, Arc<LexicalIndex>)> = None;
         {
-            let mut st = c.mu.lock();
-            if st.current != current {
-                st.current = current.clone();
-                st.indexes.clear();
-                st.order.clear();
-                st.documents = 0;
-                st.snapshot_hash.clear();
-                st.snapshot = None;
-                st.clear_selections();
-            }
+            let mut st = active_cache.mu.lock();
             if let Some(existing) = st.indexes.get(&key) {
                 return Ok(Arc::clone(existing));
             }
+            if hash == current {
+                if let Some((prev_rev, prev_key)) = st.latest_lexical_by_scope.get(&scope_fk).cloned()
+                {
+                    if prev_rev < cur_rev {
+                        if let Some(prev_idx) = st.indexes.remove(&prev_key) {
+                            st.documents = st.documents.saturating_sub(prev_idx.docs.len());
+                            st.order.retain(|k| k != &prev_key);
+                            st.latest_lexical_by_scope.remove(&scope_fk);
+                            prev_candidate = Some((prev_rev, prev_key, prev_idx));
+                        }
+                    }
+                }
+            }
         }
+
+        if let Some((prev_rev, _prev_key, mut arc_idx)) = prev_candidate {
+            if let Some(deltas) = self.live_corpus_deltas_between(prev_rev, cur_rev, &current) {
+                let idx_mut = Arc::make_mut(&mut arc_idx);
+                if idx_mut.advance_with_deltas(&deltas, req) {
+                    if arc_idx.docs.len() <= 150_000 {
+                        let mut st = active_cache.mu.lock();
+                        let cap = st.lexical_capacity();
+                        if arc_idx.docs.len() <= cap && !st.indexes.contains_key(&key) {
+                            while st.documents + arc_idx.docs.len() > cap && !st.order.is_empty() {
+                                let oldest = st.order.remove(0);
+                                if let Some(old_idx) = st.indexes.remove(&oldest) {
+                                    st.documents = st.documents.saturating_sub(old_idx.docs.len());
+                                }
+                            }
+                            st.documents += arc_idx.docs.len();
+                            st.indexes.insert(key.clone(), Arc::clone(&arc_idx));
+                            st.order.push(key.clone());
+                            st.latest_lexical_by_scope.insert(scope_fk, (cur_rev, key));
+                        }
+                    }
+                    return Ok(arc_idx);
+                }
+            }
+        }
+
         let index = Arc::new(LexicalIndex::new_from_docs(docs));
         if docs.len() > 150_000 {
             return Ok(index);
         }
-        let mut st = c.mu.lock();
-        if st.current != current {
-            return Ok(index);
+        let mut st = active_cache.mu.lock();
+        if hash == current && st.current != current {
+            st.current = current.clone();
         }
         let cap = st.lexical_capacity();
         if docs.len() > cap {
@@ -1428,7 +1829,7 @@ impl Store {
         if let Some(existing) = st.indexes.get(&key) {
             return Ok(Arc::clone(existing));
         }
-        while st.documents + docs.len() > cap && !st.order.is_empty() {
+        while (st.order.len() >= 256 || st.documents + docs.len() > cap) && !st.order.is_empty() {
             let oldest = st.order.remove(0);
             if let Some(old_idx) = st.indexes.remove(&oldest) {
                 st.documents = st.documents.saturating_sub(old_idx.docs.len());
@@ -1436,7 +1837,10 @@ impl Store {
         }
         st.documents += docs.len();
         st.indexes.insert(key.clone(), Arc::clone(&index));
-        st.order.push(key);
+        st.order.push(key.clone());
+        if hash == current {
+            st.latest_lexical_by_scope.insert(scope_fk, (cur_rev, key));
+        }
         Ok(index)
     }
 

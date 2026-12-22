@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use axum::extract::Request;
+use axum::http::StatusCode;
 use axum::response::Response;
 use horizon_view::{Composition, DeleteViewRequest, ViewError, Witness};
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
-use crate::error::{view_error, WorkspaceError};
+use crate::error::{view_error, write_json, WorkspaceError};
 use crate::operations::read_strict_body;
 use crate::server::Server;
 use crate::v1_records::ViewOwner;
@@ -59,16 +60,32 @@ impl Server {
         let id = parsed.id;
         let rev = parsed.revision;
 
+        if action == "read" {
+            if owner.user_id.trim().is_empty() || owner.user_id.len() > 512 {
+                return view_error(&WorkspaceError::View(ViewError::Invalid));
+            }
+            if let Some(user) = self.users.try_acquire_ready_owner(false, &owner) {
+                if let Some(views) = user.peek_open_views() {
+                    let _vwguard = user.view_writes.read();
+                    return match views.composition(&id) {
+                        Ok(out) => write_json(StatusCode::OK, &out),
+                        Err(e) => view_error(&WorkspaceError::from(e)),
+                    };
+                }
+            }
+        }
+
         let me = Arc::clone(&self);
         self.with_views(false, "/v1/compose", owner, false, false, move |_ctx, views, user| {
-            let _wguard = user.lock_writes();
-            let _vwguard = user.view_writes.lock();
             match action.as_str() {
                 "read" => {
+                    let _vwguard = user.view_writes.read();
                     let out = views.composition(&id)?;
                     Ok(serde_json::to_value(out).unwrap_or(JsonValue::Null))
                 }
                 "compose" => {
+                    let _wguard = user.lock_writes();
+                    let _vwguard = user.view_writes.write();
                     let policy = me.view_search_policy();
                     let mask = me.current_safety_mask();
                     let me_sig = Arc::clone(&me);
@@ -77,6 +94,8 @@ impl Server {
                     Ok(serde_json::to_value(out).unwrap_or(JsonValue::Null))
                 }
                 "delete" => {
+                    let _wguard = user.lock_writes();
+                    let _vwguard = user.view_writes.write();
                     let old = views.composition(&id)?;
                     if rev.is_empty() || rev != old.revision {
                         return Err(WorkspaceError::View(ViewError::Conflict));

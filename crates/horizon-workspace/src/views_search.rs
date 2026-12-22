@@ -511,7 +511,7 @@ impl Server {
                         ROUTE_OTHER,
                         me.search_gate.as_ref(),
                     )?;
-                    let _vwguard = user.view_writes.lock();
+                    let _vwguard = user.view_writes.write();
                     let mut build_err: Option<WorkspaceError> = None;
                     let rv = v.refresh_search(refresh_req, |spec| {
                         match me.build_search_snapshot(ctx, user, spec, &[]) {

@@ -392,8 +392,23 @@ impl Drop for PooledConn {
     }
 }
 
-/// Closable writer SQLite connection slot matching Go's `*sql.DB` `.Close()` lifecycle.
-pub struct DbSlot(Mutex<Option<Connection>>);
+pub(crate) struct CachedTimelineEntry {
+    pub token: String,
+    pub raw: Box<[u8]>,
+    pub state: Arc<TimelineState>,
+}
+
+/// Closable writer SQLite connection slot matching Go's `*sql.DB` `.Close()` lifecycle,
+/// paired with transactionally coherent per-DB caches shared across `Store` and `Overlay`.
+pub struct DbSlot {
+    conn: Mutex<Option<Connection>>,
+    hz_schema_ready: AtomicBool,
+    last_writer_data_version: std::sync::atomic::AtomicI64,
+    last_verified_total_changes: std::sync::atomic::AtomicU64,
+    timelines_cache: Mutex<HashMap<String, CachedTimelineEntry>>,
+    hz_projection_cache: Mutex<crate::timelines_ops::SlotHzProjectionCache>,
+    timeline_save_ticks: std::sync::atomic::AtomicUsize,
+}
 
 pub struct DbGuard<'a>(parking_lot::MutexGuard<'a, Option<Connection>>);
 
@@ -412,11 +427,23 @@ impl std::ops::DerefMut for DbGuard<'_> {
 
 impl DbSlot {
     pub fn new(conn: Connection) -> Self {
-        Self(Mutex::new(Some(conn)))
+        let init_dv = conn
+            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(-1);
+        let init_tc = conn.total_changes();
+        Self {
+            conn: Mutex::new(Some(conn)),
+            hz_schema_ready: AtomicBool::new(false),
+            last_writer_data_version: std::sync::atomic::AtomicI64::new(init_dv),
+            last_verified_total_changes: std::sync::atomic::AtomicU64::new(init_tc),
+            timelines_cache: Mutex::new(HashMap::new()),
+            hz_projection_cache: Mutex::new(crate::timelines_ops::SlotHzProjectionCache::default()),
+            timeline_save_ticks: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     pub fn lock_conn(&self) -> StoreResult<DbGuard<'_>> {
-        let guard = self.0.lock();
+        let guard = self.conn.lock();
         if guard.is_none() {
             return Err(StoreError::other("sql: database is closed"));
         }
@@ -428,12 +455,158 @@ impl DbSlot {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.0.lock().is_none()
+        self.conn.lock().is_none()
     }
 
     pub fn close(&self) {
-        let conn = self.0.lock().take();
+        let conn = self.conn.lock().take();
+        self.hz_schema_ready.store(false, Ordering::Release);
+        self.last_writer_data_version.store(-1, Ordering::Release);
+        self.last_verified_total_changes.store(0, Ordering::Release);
+        self.timelines_cache.lock().clear();
+        self.hz_projection_cache.lock().clear();
         drop(conn);
+    }
+
+    #[inline]
+    pub(crate) fn ack_internal_conn_changes(&self, writer_conn: &Connection) {
+        self.last_verified_total_changes
+            .store(writer_conn.total_changes(), Ordering::Release);
+        if let Ok(dv) = writer_conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)) {
+            self.last_writer_data_version.store(dv, Ordering::Release);
+        }
+    }
+
+    /// Detects if another SQLite connection mutated the database file since our last writer transaction,
+    /// invalidating in-memory caches when external SQL writes occur.
+    pub(crate) fn sync_external_data_version(&self, writer_conn: &Connection) -> bool {
+        if let Ok(dv) = writer_conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)) {
+            let prev = self.last_writer_data_version.swap(dv, Ordering::AcqRel);
+            if prev != -1 && prev != dv {
+                self.timelines_cache.lock().clear();
+                self.hz_projection_cache.lock().clear();
+                return false;
+            }
+            return prev != -1;
+        }
+        false
+    }
+
+    pub(crate) fn try_fast_cached_timeline(
+        &self,
+        scope_key: &str,
+        readonly: bool,
+    ) -> StoreResult<Option<Option<(Arc<TimelineState>, String)>>> {
+        if !self.timelines_cache.lock().contains_key(scope_key) {
+            return Ok(None);
+        }
+        let Some(guard) = self.conn.try_lock() else {
+            return Ok(None);
+        };
+        let Some(ref conn) = *guard else {
+            return Err(StoreError::other("sql: database is closed"));
+        };
+        let tc_clean =
+            conn.total_changes() == self.last_verified_total_changes.load(Ordering::Acquire);
+        let tok_opt: Option<String> = {
+            let mut stmt = match conn.prepare_cached("SELECT token FROM timelines WHERE scope=?1") {
+                Ok(s) => s,
+                Err(e) if readonly && e.to_string().contains("no such table") => {
+                    return Ok(Some(None));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match stmt.query_row(params![scope_key], |r| r.get(0)) {
+                Ok(tok) => Some(tok),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) if readonly && e.to_string().contains("no such table") => None,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let dv_clean = self.sync_external_data_version(conn);
+        drop(guard);
+        let Some(tok) = tok_opt else {
+            self.timelines_cache.lock().remove(scope_key);
+            return Ok(Some(None));
+        };
+        if !tc_clean || !dv_clean {
+            return Ok(None);
+        }
+        let hit = self
+            .timelines_cache
+            .lock()
+            .get(scope_key)
+            .filter(|e| e.token == tok)
+            .map(|e| (Arc::clone(&e.state), tok));
+        Ok(hit.map(Some))
+    }
+
+    #[inline]
+    pub(crate) fn is_hz_schema_ready(&self) -> bool {
+        self.hz_schema_ready.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_hz_schema_ready(&self) {
+        self.hz_schema_ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn get_cached_timeline_if_exact(
+        &self,
+        scope_key: &str,
+        token: &str,
+        raw: &[u8],
+    ) -> Option<Arc<TimelineState>> {
+        let hit = {
+            let guard = self.timelines_cache.lock();
+            guard
+                .get(scope_key)
+                .filter(|e| e.token == token && e.raw.as_ref() == raw)
+                .map(|e| Arc::clone(&e.state))
+        };
+        if hit.is_some() {
+            if let Some(cguard) = self.conn.try_lock() {
+                if let Some(ref conn) = *cguard {
+                    self.ack_internal_conn_changes(conn);
+                }
+            }
+        }
+        hit
+    }
+
+    pub(crate) fn put_cached_timeline(
+        &self,
+        scope_key: String,
+        token: String,
+        raw: Box<[u8]>,
+        state: Arc<TimelineState>,
+    ) {
+        if let Some(guard) = self.conn.try_lock() {
+            if let Some(ref conn) = *guard {
+                let _ = conn.query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()));
+                self.ack_internal_conn_changes(conn);
+            }
+        }
+        self.timelines_cache.lock().insert(
+            scope_key,
+            CachedTimelineEntry {
+                token,
+                raw,
+                state,
+            },
+        );
+    }
+
+    pub(crate) fn hz_projection_cache(
+        &self,
+    ) -> &Mutex<crate::timelines_ops::SlotHzProjectionCache> {
+        &self.hz_projection_cache
+    }
+
+    #[inline]
+    pub(crate) fn should_passive_checkpoint_on_save(&self) -> bool {
+        let tick = self.timeline_save_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+        tick.is_multiple_of(32)
     }
 }
 
@@ -442,11 +615,10 @@ impl ConnPool {
         max_conns: usize,
         open_fn: impl Fn() -> StoreResult<Connection> + Send + Sync + 'static,
     ) -> StoreResult<Self> {
-        let first = open_fn()?;
         Ok(Self {
             state: Mutex::new(PoolState {
-                idle: vec![first],
-                total: 1,
+                idle: Vec::new(),
+                total: 0,
                 closed: false,
             }),
             cond: Condvar::new(),
@@ -815,6 +987,10 @@ pub(crate) struct InternalRecord {
 
 impl InternalRecord {
     pub(crate) fn decode_from_raw(raw: &str) -> StoreResult<Self> {
+        Self::decode_from_raw_with_value(raw).map(|(r, _)| r)
+    }
+
+    pub(crate) fn decode_from_raw_with_value(raw: &str) -> StoreResult<(Self, JsonValue)> {
         let val: JsonValue = crate::types::decode_json_lenient(raw)?;
         let Some(obj) = val.as_object() else {
             return Err(StoreError::other("invalid record JSON: expected object"));
@@ -839,7 +1015,7 @@ impl InternalRecord {
             Some(JsonValue::Object(m)) => m.clone(),
             Some(_) => return Err(StoreError::other("field data must be object")),
         };
-        Ok(Self {
+        let rec = Self {
             id: get_str("id")?,
             kind: get_str("kind")?,
             scope: get_str("scope")?,
@@ -853,7 +1029,8 @@ impl InternalRecord {
             raw: raw.to_string(),
             has_content,
             ..Default::default()
-        })
+        };
+        Ok((rec, val))
     }
 
     pub(crate) fn data_source_id(&self) -> &str {
@@ -943,6 +1120,20 @@ fn ensure_table_columns_tx(tx: &Transaction<'_>, table: &str, defs: &[&str]) -> 
                 return Err(e.into());
             }
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_hz_views_schema_cached_tx(
+    tx: &Transaction<'_>,
+    slot: Option<&DbSlot>,
+) -> StoreResult<()> {
+    if slot.is_some_and(|s| s.is_hz_schema_ready()) {
+        return Ok(());
+    }
+    ensure_hz_views_schema_tx(tx)?;
+    if let Some(s) = slot {
+        s.mark_hz_schema_ready();
     }
     Ok(())
 }
@@ -1814,11 +2005,10 @@ impl Overlay {
 pub(crate) fn resolve_revision(conn: &Connection, requested: &str) -> StoreResult<(i64, String)> {
     if requested.is_empty() {
         let row: Option<(String, Option<String>)> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT d.value, r.value FROM meta d LEFT JOIN meta r ON r.key = 'revision/' || d.value WHERE d.key = 'digest'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let Some((digest, Some(num_str))) = row else {
             return Err(StoreError::UnknownRevision);
@@ -1830,9 +2020,8 @@ pub(crate) fn resolve_revision(conn: &Connection, requested: &str) -> StoreResul
     } else {
         let key = format!("revision/{requested}");
         let num_str: Option<String> = conn
-            .query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT value FROM meta WHERE key=?1")?
+            .query_row(params![key], |r| r.get(0))
             .optional()?;
         let Some(num_str) = num_str else {
             return Err(StoreError::UnknownRevision);
@@ -2029,7 +2218,7 @@ pub(crate) fn project_records_to_hz_in_tx(
     }
 
     if !rec_rows.is_empty() {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO hz_records(record_id, workspace_id, source_id, locator, content_hash, role, created_at, rev, consolidated)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
              ON CONFLICT(record_id) DO UPDATE SET
@@ -2048,7 +2237,7 @@ pub(crate) fn project_records_to_hz_in_tx(
     }
 
     if !chunk_rows.is_empty() {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO hz_chunks(chunk_id, record_id, start_byte, end_byte, content_preview)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(chunk_id) DO UPDATE SET
@@ -2259,6 +2448,18 @@ PRAGMA cache_size=-1000;
             "SELECT id, record_json FROM record_versions WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1)",
         );
         if let Some(list) = ids {
+            if list.len() == 1 {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT record_json FROM record_versions WHERE id=?2 AND rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1)",
+                )?;
+                if let Some(raw) = stmt
+                    .query_row(params![rev, &list[0]], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    out.records.push(raw);
+                }
+                return Ok(out);
+            }
             if list.len() <= 500 {
                 let mut ph = String::new();
                 for idx in 0..list.len() {
@@ -2269,7 +2470,7 @@ PRAGMA cache_size=-1000;
                     ph.push_str(&(idx + 2).to_string());
                 }
                 sql.push_str(&format!(" AND id IN ({ph}) ORDER BY seq"));
-                let mut stmt = conn.prepare(&sql)?;
+                let mut stmt = conn.prepare_cached(&sql)?;
                 let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + list.len());
                 bind.push(rusqlite::types::Value::Integer(rev));
                 for id in list {
@@ -2286,7 +2487,7 @@ PRAGMA cache_size=-1000;
         sql.push_str(" ORDER BY seq");
         let wanted: Option<HashSet<&str>> =
             ids.map(|list| list.iter().map(|s| s.as_str()).collect());
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(params![rev])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
@@ -2306,12 +2507,16 @@ PRAGMA cache_size=-1000;
         }
         let mut conn = self.db.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let corpus_guard = crate::query_index::StagedCorpusGuard::new(self);
         let on_commit = req.on_tx_commit.take();
         let hash = self.put_in_tx(&tx, &req)?;
         if let Some(cb) = on_commit {
             cb(&tx, &hash)?;
         }
         tx.commit()?;
+        self.db.ack_internal_conn_changes(&conn);
+        corpus_guard.commit();
+        drop(conn);
         self.on_after_put();
         Ok(hash)
     }
@@ -2326,9 +2531,10 @@ PRAGMA cache_size=-1000;
 
     pub(crate) fn put_in_tx(&self, tx: &Transaction<'_>, req: &PutRequest<'_>) -> StoreResult<String> {
         let mut values = Vec::with_capacity(req.upsert.len());
+        let mut parsed_vals = Vec::with_capacity(req.upsert.len());
         let mut seen = HashSet::with_capacity(req.upsert.len());
         for up in &req.upsert {
-            let mut r = InternalRecord::decode_from_raw(&up.record_json)?;
+            let (mut r, top_val) = InternalRecord::decode_from_raw_with_value(&up.record_json)?;
             if r.id.is_empty()
                 || r.kind.is_empty()
                 || r.scope.is_empty()
@@ -2342,6 +2548,7 @@ PRAGMA cache_size=-1000;
             r.search_text = up.search_text.clone();
             r.vector_text = up.vector_text.clone();
             values.push(r);
+            parsed_vals.push(top_val);
         }
 
         let (rev, cur_hash) = resolve_revision(tx, "")?;
@@ -2354,8 +2561,11 @@ PRAGMA cache_size=-1000;
             check_pending_documents_tx(tx, &req.pending_documents)?;
         }
 
-        let seq_str: String =
-            tx.query_row("SELECT value FROM meta WHERE key='seq'", [], |r| r.get(0))?;
+        let corpus_ready = self.ensure_live_corpus_synced(tx, rev, &cur_hash).is_ok();
+
+        let seq_str: String = tx
+            .prepare_cached("SELECT value FROM meta WHERE key='seq'")?
+            .query_row([], |r| r.get(0))?;
         let mut seq: i64 = seq_str
             .parse()
             .map_err(|e| StoreError::other(format!("invalid seq int: {e}")))?;
@@ -2382,23 +2592,21 @@ PRAGMA cache_size=-1000;
         }
 
         let mut append_only = req.delete.is_empty();
+        let mut replaced_ids: Vec<String> = Vec::new();
         if !values.is_empty() {
-            let mut existing_seq: HashMap<String, i64> = HashMap::new();
-            for batch in values.chunks(400) {
-                let ph = sql_placeholders(batch.len());
-                let mut stmt = tx.prepare(&format!(
-                    "SELECT id, seq FROM record_versions WHERE rev_to IS NULL AND id IN ({ph})"
-                ))?;
-                let mut rows = stmt.query(params_from_iter(batch.iter().map(|r| &r.id)))?;
-                while let Some(row) = rows.next()? {
-                    let id: String = row.get(0)?;
-                    let old_seq: i64 = row.get(1)?;
-                    existing_seq.insert(id, old_seq);
+            let existing_seq: HashMap<String, i64> = if corpus_ready {
+                if let Some(found) = self.live_corpus_existing_seqs(rev, &cur_hash, &values) {
+                    found
+                } else {
+                    Self::query_existing_seqs_tx(tx, &values)?
                 }
-            }
+            } else {
+                Self::query_existing_seqs_tx(tx, &values)?
+            };
+
             if !existing_seq.is_empty() {
                 append_only = false;
-                let replaced_ids: Vec<String> = values
+                replaced_ids = values
                     .iter()
                     .filter(|r| existing_seq.contains_key(&r.id))
                     .map(|r| r.id.clone())
@@ -2430,10 +2638,10 @@ PRAGMA cache_size=-1000;
                 }
             }
             {
-                let mut insert_stmt = tx.prepare(
+                let mut insert_stmt = tx.prepare_cached(
                     "INSERT INTO record_versions VALUES(?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 )?;
-                for r in &values {
+                for r in &mut values {
                     let status_json = r.data.get("status").map(|v| v.to_string());
                     insert_stmt.execute(params![
                         r.id,
@@ -2451,6 +2659,9 @@ PRAGMA cache_size=-1000;
                         status_json,
                         r.created_at,
                     ])?;
+                    r.version_id = tx.last_insert_rowid();
+                    r.write_revision = next_rev;
+                    r.token_count = -1;
                 }
             }
         }
@@ -2465,28 +2676,74 @@ PRAGMA cache_size=-1000;
         let next_rev_str = next_rev.to_string();
         let seq_out_str = seq.to_string();
         let rev_key = format!("revision/{new_hash}");
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO meta VALUES(?1,?2),(?3,?4),(?5,?6),(?7,?8) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![
-                "revision",
-                next_rev_str,
-                "seq",
-                seq_out_str,
-                "digest",
-                new_hash,
-                rev_key,
-                next_rev_str
-            ],
-        )?;
+        )?
+        .execute(params![
+            "revision",
+            next_rev_str,
+            "seq",
+            seq_out_str,
+            "digest",
+            new_hash,
+            rev_key,
+            next_rev_str
+        ])?;
         project_records_to_hz_in_tx(tx, &values, &req.delete, next_rev)?;
+
+        if corpus_ready {
+            let mut removed_ids = Vec::with_capacity(req.delete.len() + replaced_ids.len());
+            let mut rem_seen = HashSet::with_capacity(req.delete.len() + replaced_ids.len());
+            for id in req.delete.iter().chain(replaced_ids.iter()) {
+                if rem_seen.insert(id.as_str()) {
+                    removed_ids.push(id.clone());
+                }
+            }
+            let mut upserted_docs: Vec<crate::query_index::QueryDoc> = values
+                .iter()
+                .zip(parsed_vals.iter())
+                .map(|(r, val)| crate::query_index::QueryDoc::from_record_and_value(r.clone(), val))
+                .collect();
+            upserted_docs.sort_by_key(|d| d.seq);
+            self.stage_live_corpus_delta(crate::query_index::StagedCorpusDelta {
+                from_rev: rev,
+                from_hash: cur_hash,
+                to_rev: next_rev,
+                to_hash: new_hash.clone(),
+                to_max_seq: seq,
+                removed_ids,
+                upserted_docs,
+            });
+        }
+
         Ok(new_hash)
     }
 
-    pub(crate) fn query_records_at(
+    fn query_existing_seqs_tx(
+        tx: &Transaction<'_>,
+        values: &[InternalRecord],
+    ) -> StoreResult<HashMap<String, i64>> {
+        let mut existing_seq: HashMap<String, i64> = HashMap::new();
+        for batch in values.chunks(400) {
+            let ph = sql_placeholders(batch.len());
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT id, seq FROM record_versions WHERE rev_to IS NULL AND id IN ({ph})"
+            ))?;
+            let mut rows = stmt.query(params_from_iter(batch.iter().map(|r| &r.id)))?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let old_seq: i64 = row.get(1)?;
+                existing_seq.insert(id, old_seq);
+            }
+        }
+        Ok(existing_seq)
+    }
+
+    pub(crate) fn query_records_docs_at(
         &self,
         conn: &Connection,
         rev: i64,
-    ) -> StoreResult<Vec<InternalRecord>> {
+    ) -> StoreResult<Vec<crate::query_index::QueryDoc>> {
         let (col, join) = if self.fts {
             (
                 "COALESCE(l.token_count,-1)",
@@ -2496,25 +2753,28 @@ PRAGMA cache_size=-1000;
             ("-1", "")
         };
         let sql = format!(
-            "SELECT r.id,r.kind,r.scope,r.workspace_id,r.session_id,r.date,r.state,r.status_json,r.created_at,r.search_text,r.vector_text,r.seq,r.rowid,r.rev_from,CASE WHEN json_type(r.record_json,'$.data.sourceId')='text' THEN json_extract(r.record_json,'$.data.sourceId') END,{col}
+            "SELECT r.id,r.kind,r.scope,r.workspace_id,r.session_id,r.date,r.state,r.status_json,r.created_at,r.search_text,r.vector_text,r.seq,r.rowid,r.rev_from,r.record_json,{col}
 FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev_to>?1) ORDER BY r.seq"
         );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(params![rev])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let status: Option<String> = row.get(7)?;
-            let source_id: Option<String> = row.get(14)?;
+            let status = row
+                .get_ref(7)?
+                .as_str_or_null()
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e)))?;
+            let raw_json = row
+                .get_ref(14)?
+                .as_str()
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Text, Box::new(e)))?;
             let mut data = JsonMap::new();
             if let Some(st) = status {
-                if let Ok(v) = serde_json::from_str(&st) {
+                if let Ok(v) = serde_json::from_str(st) {
                     data.insert("status".to_string(), v);
                 }
             }
-            if let Some(sid) = source_id {
-                data.insert("sourceId".to_string(), JsonValue::String(sid));
-            }
-            out.push(InternalRecord {
+            let rec = InternalRecord {
                 id: row.get(0)?,
                 kind: row.get(1)?,
                 scope: row.get(2)?,
@@ -2533,15 +2793,106 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
                 data,
                 raw: String::new(),
                 has_content: false,
-            });
+            };
+            out.push(crate::query_index::QueryDoc::from_record_and_raw(
+                rec, raw_json,
+            ));
         }
         Ok(out)
+    }
+
+    pub(crate) fn query_records_delta_since(
+        &self,
+        conn: &Connection,
+        prev_rev: i64,
+        cur_rev: i64,
+    ) -> StoreResult<(Vec<String>, Vec<crate::query_index::QueryDoc>)> {
+        let mut removed_ids: Vec<String> = Vec::new();
+        {
+            let mut rem_stmt = conn.prepare_cached(
+                "SELECT DISTINCT id FROM record_versions WHERE rev_from<=?1 AND rev_to>?1 AND rev_to<=?2",
+            )?;
+            let mut rem_rows = rem_stmt.query(params![prev_rev, cur_rev])?;
+            while let Some(row) = rem_rows.next()? {
+                removed_ids.push(row.get(0)?);
+            }
+        }
+        let (col, join) = if self.fts {
+            (
+                "COALESCE(l.token_count,-1)",
+                " LEFT JOIN lexical_documents l ON l.version_id=r.rowid",
+            )
+        } else {
+            ("-1", "")
+        };
+        let sql = format!(
+            "SELECT r.id,r.kind,r.scope,r.workspace_id,r.session_id,r.date,r.state,r.status_json,r.created_at,r.search_text,r.vector_text,r.seq,r.rowid,r.rev_from,r.record_json,{col}
+FROM record_versions r{join} WHERE r.rev_from>?1 AND r.rev_from<=?2 AND (r.rev_to IS NULL OR r.rev_to>?2) ORDER BY r.seq"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![prev_rev, cur_rev])?;
+        let mut upserted = Vec::new();
+        while let Some(row) = rows.next()? {
+            let status = row
+                .get_ref(7)?
+                .as_str_or_null()
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e)))?;
+            let raw_json = row
+                .get_ref(14)?
+                .as_str()
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Text, Box::new(e)))?;
+            let mut data = JsonMap::new();
+            if let Some(st) = status {
+                if let Ok(v) = serde_json::from_str(st) {
+                    data.insert("status".to_string(), v);
+                }
+            }
+            let rec = InternalRecord {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                scope: row.get(2)?,
+                content: String::new(),
+                workspace_id: row.get(3)?,
+                session_id: row.get(4)?,
+                date: row.get(5)?,
+                state: row.get(6)?,
+                created_at: row.get(8)?,
+                search_text: row.get(9)?,
+                vector_text: row.get(10)?,
+                seq: row.get(11)?,
+                version_id: row.get(12)?,
+                write_revision: row.get(13)?,
+                token_count: row.get(15)?,
+                data,
+                raw: String::new(),
+                has_content: false,
+            };
+            upserted.push(crate::query_index::QueryDoc::from_record_and_raw(
+                rec, raw_json,
+            ));
+        }
+        Ok((removed_ids, upserted))
     }
 
     pub fn heads(&self, hash: &str, scope: Scope) -> StoreResult<(String, Vec<Head>)> {
         let (rev, resolved_hash) = {
             let conn = self.read_conn()?;
-            resolve_revision(&conn, hash)?
+            let pair = resolve_revision(&conn, hash)?;
+            if scope.workspace_id.is_none()
+                && scope.session_id.is_none()
+                && !scope.source_ids.is_empty()
+                && !self.has_attachments.load(Ordering::Acquire)
+            {
+                if let Some(fast_heads) = self.fast_global_heads_for_sources(
+                    &conn,
+                    pair.0,
+                    &pair.1,
+                    &scope.source_ids,
+                )? {
+                    return Ok((pair.1, fast_heads));
+                }
+            }
+            pair
         };
         let resolved = if !scope.source_ids.is_empty()
             && self.has_attachments.load(Ordering::Acquire)
@@ -2553,10 +2904,25 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
                 ..Default::default()
             }
         };
+        if !resolved.has_restrictions
+            && resolved.scope.workspace_id.is_none()
+            && resolved.scope.session_id.is_none()
+            && !resolved.scope.source_ids.is_empty()
+        {
+            let conn = self.read_conn()?;
+            if let Some(fast_heads) = self.fast_global_heads_for_sources(
+                &conn,
+                rev,
+                &resolved_hash,
+                &resolved.scope.source_ids,
+            )? {
+                return Ok((resolved_hash, fast_heads));
+            }
+        }
         let docs = self.load_query_records(rev, &resolved_hash)?;
         let mut heads = Vec::with_capacity(docs.len());
         for d in docs.iter() {
-            let r = &d.rec;
+            let r = d.record();
             if is_head_record(r, &resolved.scope)
                 && (!resolved.has_restrictions || resolved.allows_internal_record(r))
             {
@@ -2584,7 +2950,7 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
         let conn = self.read_conn()?;
         let mut out = Vec::new();
         loop {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT seq,rowid,record_json,kind,scope,workspace_id,session_id,state
                  FROM record_versions WHERE rev_to IS NULL AND seq>?1 ORDER BY seq LIMIT ?2",
             )?;
@@ -2629,26 +2995,25 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
     pub fn record(&self, scope: Scope, id: &str) -> StoreResult<Option<PageRecord>> {
         let conn = self.read_conn()?;
         let row = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT seq,rowid,record_json,kind,scope,workspace_id,session_id,state
                  FROM record_versions WHERE id=?1 AND rev_to IS NULL",
-                params![id],
-                |r| {
-                    Ok(InternalRecord {
-                        id: id.to_string(),
-                        seq: r.get(0)?,
-                        version_id: r.get(1)?,
-                        raw: r.get(2)?,
-                        kind: r.get(3)?,
-                        scope: r.get(4)?,
-                        workspace_id: r.get(5)?,
-                        session_id: r.get(6)?,
-                        state: r.get(7)?,
-                        data: JsonMap::new(),
-                        ..Default::default()
-                    })
-                },
-            )
+            )?
+            .query_row(params![id], |r| {
+                Ok(InternalRecord {
+                    id: id.to_string(),
+                    seq: r.get(0)?,
+                    version_id: r.get(1)?,
+                    raw: r.get(2)?,
+                    kind: r.get(3)?,
+                    scope: r.get(4)?,
+                    workspace_id: r.get(5)?,
+                    session_id: r.get(6)?,
+                    state: r.get(7)?,
+                    data: JsonMap::new(),
+                    ..Default::default()
+                })
+            })
             .optional()?;
         let Some(rec) = row else {
             return Ok(None);
@@ -2670,7 +3035,7 @@ FROM record_versions r{join} WHERE r.rev_from<=?1 AND (r.rev_to IS NULL OR r.rev
         limit: usize,
     ) -> StoreResult<(usize, Vec<String>)> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id,kind,scope,workspace_id,session_id,state
              FROM record_versions WHERE rev_to IS NULL AND rowid>?1 ORDER BY rowid",
         )?;

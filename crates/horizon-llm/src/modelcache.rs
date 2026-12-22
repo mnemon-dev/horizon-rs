@@ -57,12 +57,11 @@ impl ModelCache {
         }
         let guard = self.db.lock();
         let conn = guard.as_ref()?;
-        conn.query_row(
-            "SELECT body FROM replies WHERE key=?1",
-            params![key],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .ok()
+        let mut stmt = conn
+            .prepare_cached("SELECT body FROM replies WHERE key=?1")
+            .ok()?;
+        stmt.query_row(params![key], |row| row.get::<_, Vec<u8>>(0))
+            .ok()
     }
 
     pub(crate) fn store(&self, _ctx: &CallContext, key: &str, body: &[u8]) -> Result<(), LlmError> {
@@ -70,10 +69,10 @@ impl ModelCache {
         let conn = guard
             .as_ref()
             .ok_or_else(|| LlmError::plain("sql: database is closed"))?;
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO replies(key,body) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET body=excluded.body",
-            params![key, body],
         )?;
+        stmt.execute(params![key, body])?;
         Ok(())
     }
 }

@@ -548,13 +548,24 @@ impl Agent {
         Self::build(s, config, models, overlay, None).map(Arc::new)
     }
 
-    fn build(
-        s: Arc<Store>,
+    pub fn validate_config_and_models(
+        config: Config,
+        models: Models,
+    ) -> Result<(usize, i64), RetrieveError> {
+        let (own, norm_models, _policy_hash, _config_prompts, policy_consolidation) =
+            Self::validate_and_normalize(config, models)?;
+        let max_items = own.view.as_ref().map(|v| v.max_items).unwrap_or(0);
+        let mut eng = ConsolidateEngine::new(None, None, norm_models, own.consolidation);
+        eng.policy_consolidation = policy_consolidation;
+        let lag_bound = eng.job_window();
+        Ok((max_items, lag_bound))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn validate_and_normalize(
         mut config: Config,
         mut models: Models,
-        overlay: Option<Arc<Overlay>>,
-        index_error: Option<String>,
-    ) -> Result<Self, RetrieveError> {
+    ) -> Result<(Config, Models, String, Arc<PromptSet>, bool), RetrieveError> {
         if !config.read_trace_directory.is_empty()
             && !Path::new(&config.read_trace_directory).is_absolute()
         {
@@ -684,6 +695,19 @@ impl Agent {
         } else {
             PromptSet::new(&[prompts_map])
         });
+
+        Ok((own, models, policy_hash, config_prompts, policy_consolidation))
+    }
+
+    fn build(
+        s: Arc<Store>,
+        config: Config,
+        models: Models,
+        overlay: Option<Arc<Overlay>>,
+        index_error: Option<String>,
+    ) -> Result<Self, RetrieveError> {
+        let (own, models, policy_hash, config_prompts, policy_consolidation) =
+            Self::validate_and_normalize(config, models)?;
 
         let prompts_override = own.prompts_override.clone();
         let fallback_prompts = config_prompts.clone();
@@ -889,6 +913,20 @@ impl Agent {
             return Err(RetrieveError::NoModelConfigured);
         }
         Ok(self.consolidator.consolidate(ctx, req)?)
+    }
+
+    pub fn consolidate_managed_with_commit<F>(
+        &self,
+        ctx: &CallContext,
+        req: ConsolidateRequest,
+        commit: F,
+    ) -> Result<ConsolidateResult, RetrieveError>
+    where
+        F: FnOnce(&ConsolidateResult, &str, horizon_store::TimelineState) -> Result<(), StoreError>,
+    {
+        Ok(self
+            .consolidator
+            .consolidate_managed_with_commit(ctx, req, commit)?)
     }
 
     pub fn consolidate_outcome(

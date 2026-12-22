@@ -47,7 +47,8 @@ use crate::metrics::{
     ROUTE_SEARCH,
 };
 use crate::middleware::{
-    Gate, GateError, RequestInfo, ADMISSION_WAIT, REQUEST_ID_HEADER, SHED_RETRY_AFTER,
+    new_request_id, usable_request_id, Gate, GateError, RequestInfo, ADMISSION_WAIT,
+    REQUEST_ID_HEADER, SHED_RETRY_AFTER,
 };
 use crate::operations::{make_store_embed_hook, OpFlight};
 use crate::private_files::{check_state_file, clean_lexical};
@@ -58,7 +59,7 @@ use crate::scheduler::{
 };
 use crate::stores::{is_user_key, user_key, utf16_units, StoreScanner};
 use crate::tokens::{
-    constant_time_eq_32, extract_presented_tokens, sha256_bytes, BoundUserToken, TokenStore,
+    constant_time_eq_32, presented_token_slices, sha256_bytes, BoundUserToken, TokenStore,
     USER_TOKEN_PREFIX,
 };
 use crate::v1_records::ViewOwner;
@@ -146,6 +147,7 @@ pub struct ServerConfig {
     pub aml_compat: bool,
     pub runtime_mode: String,
     pub disable_recovery: bool,
+    pub disable_store_runtime: bool,
     pub free_disk_override: Option<FreeDiskFn>,
 }
 
@@ -174,6 +176,7 @@ impl Default for ServerConfig {
             aml_compat: false,
             runtime_mode: String::new(),
             disable_recovery: false,
+            disable_store_runtime: false,
             free_disk_override: None,
         }
     }
@@ -282,26 +285,8 @@ fn probe_config_and_models(
     memory_config: &MemoryConfig,
     models: &Models,
 ) -> Result<(usize, i64), String> {
-    let dir = std::env::temp_dir().join(format!("aml-probe-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let res = (|| -> Result<(usize, i64), String> {
-        let store = Arc::new(open_tenant(&dir, false).map_err(|e| e.to_string())?);
-        let agent = match Agent::new(Arc::clone(&store), memory_config.clone(), models.clone(), None)
-        {
-            Ok(a) => a,
-            Err(e) => {
-                let _ = store.close();
-                return Err(e.to_string());
-            }
-        };
-        let max_items = agent.max_items();
-        let lag_bound = agent.job_window();
-        let _ = agent.close();
-        let _ = store.close();
-        Ok((max_items, lag_bound))
-    })();
-    let _ = fs::remove_dir_all(&dir);
-    res
+    Agent::validate_config_and_models(memory_config.clone(), models.clone())
+        .map_err(|e| e.to_string())
 }
 
 pub fn settled_line(settled: &[HeldSettled]) -> String {
@@ -497,10 +482,21 @@ impl Server {
             );
         })));
 
-        let free_disk: FreeDiskFn = config
-            .free_disk_override
-            .clone()
-            .unwrap_or_else(|| Arc::new(|dir| free_disk_bytes(dir).map_err(|e| e.to_string())));
+        let free_disk: FreeDiskFn = config.free_disk_override.clone().unwrap_or_else(|| {
+            let cache: Mutex<Option<(PathBuf, Instant, u64)>> = Mutex::new(None);
+            Arc::new(move |dir| {
+                if let Some((ref cached_dir, at, bytes)) = *cache.lock() {
+                    if cached_dir == dir && at.elapsed() < Duration::from_millis(250) {
+                        return Ok(bytes);
+                    }
+                }
+                let free = free_disk_bytes(dir).map_err(|e| e.to_string())?;
+                if free >= (2 << 30) {
+                    *cache.lock() = Some((dir.to_path_buf(), Instant::now(), free));
+                }
+                Ok(free)
+            })
+        });
 
         let search_timeout = config.search_timeout;
         let max_open_stores = config.max_open_stores;
@@ -513,7 +509,7 @@ impl Server {
 
         let srv: Arc<Server> = Arc::new_cyclic(|weak_srv: &std::sync::Weak<Server>| {
             let weak_for_reg = weak_srv.clone();
-            let users = Registry::new(
+            let users = Registry::new_optional_runtime(
                 data_root.clone(),
                 max_open_stores,
                 Arc::new(move |dir| {
@@ -741,7 +737,7 @@ impl Server {
     fn open_user_dir(
         self: &Arc<Self>,
         dir: &Path,
-    ) -> Result<(Arc<Store>, Arc<Agent>, RuntimeHandle), String> {
+    ) -> Result<(Arc<Store>, Arc<Agent>, Option<RuntimeHandle>), String> {
         let user_key_name = dir
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -755,20 +751,25 @@ impl Server {
                 LogAttrs::default(),
             );
         });
-        open_user_store(dir, Some(log_fn), |store, open_dir| {
-            if !self.config.disable_recovery {
-                let _ = store.recover_operations(&self.active_tenant_op_ids(&user_key_name));
-            }
-            let dir_str = open_dir.to_string_lossy().to_string();
-            open_agent_with_models(
-                Arc::clone(store),
-                &dir_str,
-                self.config.memory_config.clone(),
-                false,
-                self.agent_models(),
-            )
-            .map_err(|e| e.to_string())
-        })
+        open_user_store_opts(
+            dir,
+            Some(log_fn),
+            !self.config.disable_store_runtime,
+            |store, open_dir| {
+                if !self.config.disable_recovery {
+                    let _ = store.recover_operations(&self.active_tenant_op_ids(&user_key_name));
+                }
+                let dir_str = open_dir.to_string_lossy().to_string();
+                open_agent_with_models(
+                    Arc::clone(store),
+                    &dir_str,
+                    self.config.memory_config.clone(),
+                    false,
+                    self.agent_models(),
+                )
+                .map_err(|e| e.to_string())
+            },
+        )
     }
 
     pub fn close_models(&self, ctx: &CallContext) -> Result<(), String> {
@@ -1666,6 +1667,11 @@ impl Server {
         self.events_hub.get_or_init(EngineEventHub::new)
     }
 
+    #[inline]
+    pub fn has_event_subscribers(&self) -> bool {
+        self.events_hub.get().is_some_and(|h| h.has_subscribers())
+    }
+
     pub fn close_token_event_streams(&self, token_id: &str) {
         if let Some(hub) = self.events_hub.get() {
             hub.close_token(token_id);
@@ -1678,6 +1684,9 @@ impl Server {
         source_id: &str,
         appended: Vec<String>,
     ) {
+        if !self.has_event_subscribers() {
+            return;
+        }
         let raw_rev = user.store().current_revision().unwrap_or_default();
         self.events_hub().publish(
             user.key(),
@@ -1705,6 +1714,9 @@ impl Server {
         scope: &Scope,
         pending: Option<usize>,
     ) {
+        if !self.has_event_subscribers() {
+            return;
+        }
         let store = user.store();
         let agent = user.agent();
         let raw_rev = store.current_revision().unwrap_or_default();
@@ -1752,7 +1764,7 @@ impl Server {
     }
 
     pub fn emit_view_published(&self, user: &Arc<UserEntry>, rv: &RegisteredView) {
-        if rv.spec.id.is_empty() {
+        if rv.spec.id.is_empty() || !self.has_event_subscribers() {
             return;
         }
         let store = user.store();
@@ -1919,7 +1931,7 @@ impl Server {
             return false;
         }
         let mut valid = false;
-        for key in extract_presented_tokens(headers) {
+        for key in presented_token_slices(headers).into_iter().flatten() {
             if key.is_empty() || key.starts_with(USER_TOKEN_PREFIX) {
                 continue;
             }
@@ -1936,39 +1948,36 @@ impl Server {
         req: &mut Request,
         required_scope: &str,
     ) -> Result<(), Response> {
-        let presented = extract_presented_tokens(req.headers());
-        for raw in &presented {
-            if !raw.starts_with(USER_TOKEN_PREFIX) {
-                continue;
-            }
-            match self.tokens.verify_restricted(raw, required_scope) {
-                Ok(bound) => {
-                    req.extensions_mut().insert(bound);
-                    return Ok(());
-                }
-                Err((401, code, msg)) => {
-                    let mut resp = write_json(
-                        StatusCode::UNAUTHORIZED,
-                        &json!({"code": code, "error": msg}),
-                    );
-                    resp.headers_mut().insert(
-                        header::WWW_AUTHENTICATE,
-                        HeaderValue::from_static("Bearer realm=\"horizon\""),
-                    );
-                    return Err(resp);
-                }
-                Err((status, code, msg)) => {
-                    return Err(write_json(
-                        StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN),
-                        &json!({"code": code, "error": msg}),
-                    ));
-                }
-            }
-        }
-
         let mut valid_api_key = false;
         let mut valid_admin_key = false;
-        for raw in &presented {
+        let mut bound_token: Option<BoundUserToken> = None;
+
+        for raw in presented_token_slices(req.headers()).into_iter().flatten() {
+            if raw.starts_with(USER_TOKEN_PREFIX) {
+                match self.tokens.verify_restricted(raw, required_scope) {
+                    Ok(bound) => {
+                        bound_token = Some(bound);
+                        break;
+                    }
+                    Err((401, code, msg)) => {
+                        let mut resp = write_json(
+                            StatusCode::UNAUTHORIZED,
+                            &json!({"code": code, "error": msg}),
+                        );
+                        resp.headers_mut().insert(
+                            header::WWW_AUTHENTICATE,
+                            HeaderValue::from_static("Bearer realm=\"horizon\""),
+                        );
+                        return Err(resp);
+                    }
+                    Err((status, code, msg)) => {
+                        return Err(write_json(
+                            StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN),
+                            &json!({"code": code, "error": msg}),
+                        ));
+                    }
+                }
+            }
             if raw.is_empty() {
                 continue;
             }
@@ -1981,6 +1990,11 @@ impl Server {
                     valid_admin_key = true;
                 }
             }
+        }
+
+        if let Some(bound) = bound_token {
+            req.extensions_mut().insert(bound);
+            return Ok(());
         }
         if valid_admin_key && !required_scope.is_empty() {
             req.extensions_mut().insert(ViewAdminMarker);
@@ -2114,33 +2128,48 @@ impl Server {
         router.layer(from_fn(move |mut req: Request, next: Next| {
             let s = Arc::clone(&srv);
             async move {
+                let path_ref = req.uri().path();
+                if path_ref == "/health" || path_ref == "/" {
+                    let req_id_hv = req
+                        .headers()
+                        .get(REQUEST_ID_HEADER)
+                        .and_then(|hv| {
+                            hv.to_str()
+                                .ok()
+                                .filter(|id| usable_request_id(id))
+                                .map(|_| hv.clone())
+                        })
+                        .or_else(|| HeaderValue::from_str(&new_request_id()).ok());
+                    let mut resp = next.run(req).await;
+                    if let Some(hv) = req_id_hv {
+                        resp.headers_mut().insert(REQUEST_ID_HEADER, hv);
+                    }
+                    return resp;
+                }
+
+                let path = path_ref.to_string();
+                let method = req.method().clone();
                 let incoming_id = req
                     .headers()
                     .get(REQUEST_ID_HEADER)
                     .and_then(|v| v.to_str().ok());
                 let info = RequestInfo::new(incoming_id);
-                let req_id_str = info.request_id.clone();
+                let req_id_hv = HeaderValue::from_str(info.request_id()).ok();
                 req.extensions_mut().insert(info.clone());
-
-                let method = req.method().as_str().to_string();
-                let path = req.uri().path().to_string();
-                let skip_log = path == "/health" || path == "/";
                 let started = Instant::now();
 
                 let mut resp = next.run(req).await;
-                if let Ok(hv) = HeaderValue::from_str(&req_id_str) {
+                if let Some(hv) = req_id_hv {
                     resp.headers_mut().insert(REQUEST_ID_HEADER, hv);
                 }
 
-                if !skip_log {
-                    let status = resp.status().as_u16() as i32;
-                    let ms = started.elapsed().as_millis() as i64;
-                    s.log_with_attrs(
-                        LogLevel::Info,
-                        format!("{method} {path} {status} {ms}ms"),
-                        info.to_log_attrs(status, ms),
-                    );
-                }
+                let status = resp.status().as_u16() as i32;
+                let ms = started.elapsed().as_millis() as i64;
+                s.log_with_attrs(
+                    LogLevel::Info,
+                    format!("{} {path} {status} {ms}ms", method.as_str()),
+                    info.to_log_attrs(status, ms),
+                );
                 resp
             }
         }))
@@ -2715,6 +2744,19 @@ pub fn open_user_store<F>(
 where
     F: FnOnce(&Arc<Store>, &Path) -> Result<Arc<Agent>, String>,
 {
+    let (store, agent, stop) = open_user_store_opts(dir, log_fn, true, open_agent)?;
+    Ok((store, agent, stop.expect("runtime initialized")))
+}
+
+fn open_user_store_opts<F>(
+    dir: &Path,
+    log_fn: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    start_runtime: bool,
+    open_agent: F,
+) -> Result<(Arc<Store>, Arc<Agent>, Option<RuntimeHandle>), String>
+where
+    F: FnOnce(&Arc<Store>, &Path) -> Result<Arc<Agent>, String>,
+{
     struct OpenUserGuard {
         opened: bool,
         store: Option<Arc<Store>>,
@@ -2751,13 +2793,15 @@ where
     store.set_embed_hook(Some(make_store_embed_hook()));
     guard.store = Some(store);
 
-    let stop = guard
-        .store
-        .as_ref()
-        .expect("store initialized")
-        .start_runtime()
-        .map_err(|e| e.to_string())?;
-    guard.stop = Some(stop);
+    if start_runtime {
+        let stop = guard
+            .store
+            .as_ref()
+            .expect("store initialized")
+            .start_runtime()
+            .map_err(|e| e.to_string())?;
+        guard.stop = Some(stop);
+    }
 
     let agent = open_agent(guard.store.as_ref().expect("store initialized"), dir)?;
     guard.agent = Some(agent);
@@ -2766,7 +2810,7 @@ where
     Ok((
         guard.store.take().expect("store initialized"),
         guard.agent.take().expect("agent initialized"),
-        guard.stop.take().expect("runtime initialized"),
+        guard.stop.take(),
     ))
 }
 

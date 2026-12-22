@@ -263,7 +263,7 @@ fn read_digest_state(
     rev: i64,
     digest: &str,
 ) -> StoreResult<Option<GoSha256>> {
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT key, value FROM meta WHERE key IN (?1, ?2)",
     )?;
     let mut rows = stmt.query(params![DIGEST_STATE_REVISION_KEY, DIGEST_STATE_KEY])?;
@@ -300,10 +300,17 @@ fn write_digest_state(tx: &Transaction<'_>, h: &GoSha256, rev: i64) -> StoreResu
     let state = h.marshal_binary();
     let encoded = base64_encode(&state);
     let rev_str = rev.to_string();
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO meta VALUES(?1,?2),(?3,?4) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![DIGEST_STATE_KEY, encoded, DIGEST_STATE_REVISION_KEY, rev_str],
     )
+    .and_then(|mut s| {
+        s.execute(params![
+            DIGEST_STATE_KEY,
+            encoded,
+            DIGEST_STATE_REVISION_KEY,
+            rev_str
+        ])
+    })
     .map_err(|e| StoreError::other(format!("save digest state: {e}")))?;
     Ok(())
 }
@@ -325,7 +332,7 @@ pub fn recompute_digest(tx: &Transaction<'_>, rev: i64) -> StoreResult<String> {
     h.update(b"[");
     let mut first = true;
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT record_json FROM record_versions WHERE rev_from<=?1 AND (rev_to IS NULL OR rev_to>?1) ORDER BY seq",
         )?;
         let mut rows = stmt.query(params![rev])?;

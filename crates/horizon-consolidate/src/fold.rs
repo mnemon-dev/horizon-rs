@@ -417,56 +417,175 @@ pub fn lexical_tokens(text: &str) -> Vec<String> {
     out
 }
 
+#[inline]
+fn cmp_usize_lexical(mut a: usize, mut b: usize) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    let mut buf_a = [0u8; 20];
+    let mut buf_b = [0u8; 20];
+    let mut ia = 20;
+    let mut ib = 20;
+    if a == 0 {
+        ia -= 1;
+        buf_a[ia] = b'0';
+    } else {
+        while a > 0 {
+            ia -= 1;
+            buf_a[ia] = b'0' + (a % 10) as u8;
+            a /= 10;
+        }
+    }
+    if b == 0 {
+        ib -= 1;
+        buf_b[ib] = b'0';
+    } else {
+        while b > 0 {
+            ib -= 1;
+            buf_b[ib] = b'0' + (b % 10) as u8;
+            b /= 10;
+        }
+    }
+    buf_a[ia..].cmp(&buf_b[ib..])
+}
+
 /// BM25Top ranks texts against query using JS-rounded BM25.
 pub fn bm25_top(texts: &[String], query: &str, limit: usize) -> Vec<usize> {
     if texts.is_empty() || limit == 0 {
         return Vec::new();
     }
-    BM25Index::new(texts).top(query, limit)
-}
+    let mut terms = Vec::new();
+    let mut term_idx: HashMap<String, usize> = HashMap::new();
+    for token in lexical_tokens(query) {
+        if !term_idx.contains_key(&token) {
+            let idx = terms.len();
+            term_idx.insert(token.clone(), idx);
+            terms.push(token);
+        }
+    }
+    if terms.is_empty() {
+        return Vec::new();
+    }
 
-#[derive(Debug, Clone)]
-struct Bm25Doc {
-    tf: HashMap<String, usize>,
-    length: usize,
+    let mut term_postings: Vec<Vec<(u32, u32)>> = vec![Vec::new(); terms.len()];
+    let mut doc_lengths: Vec<u32> = Vec::with_capacity(texts.len());
+    let mut total = 0usize;
+    let mut local_tf: Vec<(usize, u32)> = Vec::with_capacity(terms.len());
+
+    for (doc_i, text) in texts.iter().enumerate() {
+        let tokens = lexical_tokens(text);
+        let length = tokens.len();
+        total += length;
+        doc_lengths.push(length as u32);
+        local_tf.clear();
+        for token in tokens {
+            if let Some(&t_idx) = term_idx.get(&token) {
+                if let Some(entry) = local_tf.iter_mut().find(|(ti, _)| *ti == t_idx) {
+                    entry.1 += 1;
+                } else {
+                    local_tf.push((t_idx, 1));
+                }
+            }
+        }
+        for &(t_idx, tf) in &local_tf {
+            term_postings[t_idx].push((doc_i as u32, tf));
+        }
+    }
+
+    if total == 0 {
+        return Vec::new();
+    }
+    let n = texts.len() as f64;
+    let average = (total as f64) / n;
+    let mut hits: Vec<(usize, f64)> = Vec::new();
+    let mut hit_pos: HashMap<u32, usize> = HashMap::new();
+
+    for plist in &term_postings {
+        if plist.is_empty() {
+            continue;
+        }
+        let count = plist.len() as f64;
+        let idf = js_log(1.0 + (n - count + 0.5) / (count + 0.5));
+        for &(doc_u32, tf_u32) in plist {
+            let doc_idx = doc_u32 as usize;
+            let tf = tf_u32 as f64;
+            let scaled = 1.2 * (0.25 + 0.75 * (doc_lengths[doc_idx] as f64) / average);
+            let delta = (1.0 * idf) * (tf * 2.2) / (tf + scaled);
+            if let Some(&pos) = hit_pos.get(&doc_u32) {
+                hits[pos].1 += delta;
+            } else {
+                let mut score = 0.0f64;
+                score += delta;
+                let pos = hits.len();
+                hit_pos.insert(doc_u32, pos);
+                hits.push((doc_idx, score));
+            }
+        }
+    }
+
+    hits.retain(|h| h.1 > 0.0);
+    let cmp_hit = |a: &(usize, f64), b: &(usize, f64)| {
+        if a.1 != b.1 {
+            b.1.total_cmp(&a.1)
+        } else {
+            cmp_usize_lexical(a.0, b.0)
+        }
+    };
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit - 1, cmp_hit);
+        hits.truncate(limit);
+    }
+    hits.sort_by(cmp_hit);
+    hits.into_iter().map(|h| h.0).collect()
 }
 
 #[derive(Debug, Clone)]
 pub struct BM25Index {
-    docs: Vec<Bm25Doc>,
-    df: HashMap<String, usize>,
-    average: f64,
+    doc_scaled: Vec<f64>,
+    postings: HashMap<String, Vec<(u32, u32)>>,
 }
 
 impl BM25Index {
     pub fn new(texts: &[String]) -> Self {
-        let mut docs = Vec::with_capacity(texts.len());
-        let mut df: HashMap<String, usize> = HashMap::new();
+        let mut doc_lengths = Vec::with_capacity(texts.len());
+        let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         let mut total = 0usize;
-        for text in texts {
+        let mut tf: HashMap<String, u32> = HashMap::new();
+        for (doc_i, text) in texts.iter().enumerate() {
             let tokens = lexical_tokens(text);
-            let mut tf: HashMap<String, usize> = HashMap::new();
             let length = tokens.len();
-            for token in tokens {
-                let entry = tf.entry(token.clone()).or_insert(0);
-                if *entry == 0 {
-                    *df.entry(token).or_insert(0) += 1;
-                }
-                *entry += 1;
-            }
             total += length;
-            docs.push(Bm25Doc { tf, length });
+            doc_lengths.push(length);
+            tf.clear();
+            for token in tokens {
+                *tf.entry(token).or_insert(0) += 1;
+            }
+            let doc_u32 = doc_i as u32;
+            for (token, count) in tf.drain() {
+                postings.entry(token).or_default().push((doc_u32, count));
+            }
         }
-        let average = if docs.is_empty() {
+        let average = if doc_lengths.is_empty() {
             0.0
         } else {
-            (total as f64) / (docs.len() as f64)
+            (total as f64) / (doc_lengths.len() as f64)
         };
-        Self { docs, df, average }
+        let doc_scaled = if average == 0.0 {
+            vec![0.0; doc_lengths.len()]
+        } else {
+            doc_lengths
+                .into_iter()
+                .map(|len| 1.2 * (0.25 + 0.75 * (len as f64) / average))
+                .collect()
+        };
+        Self {
+            doc_scaled,
+            postings,
+        }
     }
 
     pub fn top(&self, query: &str, limit: usize) -> Vec<usize> {
-        if self.docs.is_empty() || limit == 0 {
+        if self.doc_scaled.is_empty() || limit == 0 || self.postings.is_empty() {
             return Vec::new();
         }
         let mut terms = Vec::new();
@@ -476,41 +595,48 @@ impl BM25Index {
                 terms.push(token);
             }
         }
-        let n = self.docs.len() as f64;
-        struct Hit {
-            i: usize,
-            id: String,
-            score: f64,
+        if terms.is_empty() {
+            return Vec::new();
         }
-        let mut hits = Vec::new();
-        for (i, d) in self.docs.iter().enumerate() {
-            let mut score = 0.0f64;
-            for token in &terms {
-                let tf = *d.tf.get(token).unwrap_or(&0) as f64;
-                if tf == 0.0 {
-                    continue;
+        let n = self.doc_scaled.len() as f64;
+        let mut hits: Vec<(usize, f64)> = Vec::new();
+        let mut hit_pos: HashMap<u32, usize> = HashMap::new();
+        for token in &terms {
+            let Some(plist) = self.postings.get(token) else {
+                continue;
+            };
+            let count = plist.len() as f64;
+            let idf = js_log(1.0 + (n - count + 0.5) / (count + 0.5));
+            for &(doc_u32, tf_u32) in plist {
+                let doc_idx = doc_u32 as usize;
+                let tf = tf_u32 as f64;
+                let scaled = self.doc_scaled[doc_idx];
+                let delta = (1.0 * idf) * (tf * 2.2) / (tf + scaled);
+                if let Some(&pos) = hit_pos.get(&doc_u32) {
+                    hits[pos].1 += delta;
+                } else {
+                    let mut score = 0.0f64;
+                    score += delta;
+                    let pos = hits.len();
+                    hit_pos.insert(doc_u32, pos);
+                    hits.push((doc_idx, score));
                 }
-                let count = *self.df.get(token).unwrap_or(&0) as f64;
-                let idf = js_log(1.0 + (n - count + 0.5) / (count + 0.5));
-                let scaled = 1.2 * (0.25 + 0.75 * (d.length as f64) / self.average);
-                score += (1.0 * idf) * (tf * 2.2) / (tf + scaled);
-            }
-            if score > 0.0 {
-                hits.push(Hit {
-                    i,
-                    id: i.to_string(),
-                    score,
-                });
             }
         }
-        hits.sort_by(|a, b| {
-            if a.score != b.score {
-                b.score.total_cmp(&a.score)
+        hits.retain(|h| h.1 > 0.0);
+        let cmp_hit = |a: &(usize, f64), b: &(usize, f64)| {
+            if a.1 != b.1 {
+                b.1.total_cmp(&a.1)
             } else {
-                a.id.cmp(&b.id)
+                cmp_usize_lexical(a.0, b.0)
             }
-        });
-        hits.into_iter().take(limit).map(|h| h.i).collect()
+        };
+        if hits.len() > limit {
+            hits.select_nth_unstable_by(limit - 1, cmp_hit);
+            hits.truncate(limit);
+        }
+        hits.sort_by(cmp_hit);
+        hits.into_iter().map(|h| h.0).collect()
     }
 }
 
@@ -661,12 +787,13 @@ pub(crate) fn apply_reply_with(
                 } else {
                     trimmed
                 };
+                let final_title_lower = final_title.to_lowercase();
                 let existing = m
                     .threads
                     .iter()
                     .enumerate()
                     .rev()
-                    .find(|(_, t)| t.title.to_lowercase() == final_title.to_lowercase())
+                    .find(|(_, t)| t.title.to_lowercase() == final_title_lower)
                     .map(|(i, _)| i);
                 match existing {
                     Some(i) => i,
@@ -799,12 +926,41 @@ impl Engine {
         }
     }
 
+    pub fn consolidate_managed_with_commit<F>(
+        &self,
+        ctx: &CallContext,
+        req: ConsolidateRequest,
+        commit: F,
+    ) -> Result<ConsolidateResult, ConsolidateError>
+    where
+        F: FnOnce(&ConsolidateResult, &str, TimelineState) -> Result<(), horizon_store::StoreError>,
+    {
+        let mut partial = ConsolidateResult::default();
+        self.consolidate_layered_inner_with_commit(ctx, req, &mut partial, Some(commit))?;
+        Ok(partial)
+    }
+
     fn consolidate_layered_inner(
+        &self,
+        ctx: &CallContext,
+        req: ConsolidateRequest,
+        result: &mut ConsolidateResult,
+    ) -> Result<(), ConsolidateError> {
+        self.consolidate_layered_inner_with_commit::<
+            fn(&ConsolidateResult, &str, TimelineState) -> Result<(), horizon_store::StoreError>,
+        >(ctx, req, result, None)
+    }
+
+    fn consolidate_layered_inner_with_commit<F>(
         &self,
         ctx: &CallContext,
         mut req: ConsolidateRequest,
         result: &mut ConsolidateResult,
-    ) -> Result<(), ConsolidateError> {
+        custom_managed_commit: Option<F>,
+    ) -> Result<(), ConsolidateError>
+    where
+        F: FnOnce(&ConsolidateResult, &str, TimelineState) -> Result<(), horizon_store::StoreError>,
+    {
         let total_start = Instant::now();
         let mut timings = ConsolidateTimings::default();
         let settings = self.config.as_ref().ok_or_else(|| {
@@ -901,18 +1057,35 @@ impl Engine {
                 result.reading = tally;
             }
             let before = memory_size(&state.memory) as isize;
-            let mut eligible = pending_for_targets(&state.pending, &target_set);
+            let mut wanted_doc_keys: HashSet<(&str, String)> =
+                HashSet::with_capacity(plan.evidence.len());
+            for w in &plan.evidence {
+                if !w.source.is_empty() && !w.document.is_empty() {
+                    wanted_doc_keys.insert((
+                        w.source.as_str(),
+                        source_document_identity(&w.source, &w.document),
+                    ));
+                }
+            }
+            let mut eligible: Vec<PendingRecord> = state
+                .pending
+                .iter()
+                .filter(|p| {
+                    (target_set.is_empty()
+                        || (!p.source_id.is_empty()
+                            && target_set.get(&p.source_id).copied().unwrap_or(false)))
+                        && p.span.as_ref().is_some_and(|sp| {
+                            wanted_doc_keys
+                                .contains(&(p.source_id.as_str(), sp.message.clone()))
+                        })
+                })
+                .cloned()
+                .collect();
             eligible.extend(selected_pending.iter().cloned());
             let aliases = apply_maintenance(&mut state, &eligible, plan)?;
             result.managed_threads = aliases;
             result.folded += 1;
 
-            let save_start = Instant::now();
-            overlay.save_timelines(req.scope.clone(), &token, state.clone())?;
-            if let Some(ref mut t) = result.timings {
-                t.save_ms += save_start.elapsed().as_micros() as f64 / 1000.0;
-                t.total_ms = total_start.elapsed().as_micros() as f64 / 1000.0;
-            }
             let settled_from_fresh = selected_pending
                 .iter()
                 .filter(|p| {
@@ -922,9 +1095,34 @@ impl Engine {
                         .is_some_and(|sp| !sp.failed && sp.version == p.version)
                 })
                 .count();
-            result.added = (memory_size(&state.memory) as isize) - before;
-            result.remaining = pending_for_targets(&state.pending, &target_set).len()
-                + total_fresh.saturating_sub(settled_from_fresh);
+            let added = (memory_size(&state.memory) as isize) - before;
+            let pending_matching_targets = if target_set.is_empty() {
+                state.pending.len()
+            } else {
+                state
+                    .pending
+                    .iter()
+                    .filter(|p| {
+                        !p.source_id.is_empty()
+                            && target_set.get(&p.source_id).copied().unwrap_or(false)
+                    })
+                    .count()
+            };
+            let remaining =
+                pending_matching_targets + total_fresh.saturating_sub(settled_from_fresh);
+
+            let save_start = Instant::now();
+            if let Some(commit_fn) = custom_managed_commit {
+                commit_fn(result, &token, state)?;
+            } else {
+                overlay.save_timelines(req.scope.clone(), &token, state)?;
+            }
+            if let Some(ref mut t) = result.timings {
+                t.save_ms += save_start.elapsed().as_micros() as f64 / 1000.0;
+                t.total_ms = total_start.elapsed().as_micros() as f64 / 1000.0;
+            }
+            result.added = added;
+            result.remaining = remaining;
             return Ok(());
         }
         let (revision, read, unread) = self.read_new_records(
@@ -978,9 +1176,15 @@ impl Engine {
             }
         }
 
+        let added = (memory_size(&state.memory) as isize) - before;
+        let remaining = pending_for_targets(&state.pending, &target_set).len() + unread;
         if dirty {
             let save_start = Instant::now();
-            overlay.save_timelines(req.scope.clone(), &token, state.clone())?;
+            if let Some(commit_fn) = custom_managed_commit {
+                commit_fn(result, &token, state)?;
+            } else {
+                overlay.save_timelines(req.scope.clone(), &token, state)?;
+            }
             if let Some(ref mut t) = result.timings {
                 t.save_ms += save_start.elapsed().as_micros() as f64 / 1000.0;
             }
@@ -988,8 +1192,8 @@ impl Engine {
         if let Some(ref mut t) = result.timings {
             t.total_ms = total_start.elapsed().as_micros() as f64 / 1000.0;
         }
-        result.added = (memory_size(&state.memory) as isize) - before;
-        result.remaining = pending_for_targets(&state.pending, &target_set).len() + unread;
+        result.added = added;
+        result.remaining = remaining;
         if let Some(fe) = fold_err {
             return Err(fe);
         }
@@ -1117,15 +1321,20 @@ impl Engine {
         let Some(ref store) = self.store else {
             return Ok((String::new(), 0, 0));
         };
-        let (revision, heads) = store.heads("", scope.clone())?;
-        let mut fresh = store.source_work_for_targets(&revision, &heads, state, target_set)?;
+        let (revision, mut fresh) =
+            store.source_work_in_scope(scope.clone(), state, target_set)?;
         fresh.sort_by(|x, y| x.version.cmp(&y.version));
 
         let mut size = 0usize;
         let mut target_pending_count = 0usize;
-        for record in pending_for_targets(&state.pending, target_set) {
-            size += js_len(&record.header) + js_len(&record.text);
-            target_pending_count += 1;
+        for record in &state.pending {
+            if target_set.is_empty()
+                || (!record.source_id.is_empty()
+                    && target_set.get(&record.source_id).copied().unwrap_or(false))
+            {
+                size += js_len(&record.header) + js_len(&record.text);
+                target_pending_count += 1;
+            }
         }
         let mut read = 0usize;
         for part in fresh.chunks(500) {
@@ -1258,13 +1467,12 @@ impl Engine {
         let Some(ref store) = self.store else {
             return Ok((String::new(), 0, 0, Vec::new()));
         };
-        let (revision, heads) = store.heads("", scope.clone())?;
-        let mut fresh = store.source_work_for_targets(&revision, &heads, state, target_set)?;
-        fresh.sort_by(|x, y| x.version.cmp(&y.version));
+        let (revision, fresh) =
+            store.source_work_in_scope(scope.clone(), state, target_set)?;
         let total_fresh = fresh.len();
 
         let mut wanted_ids = HashSet::new();
-        let mut wanted_prefixes: Vec<(String, String)> = Vec::new();
+        let mut wanted_prefixes: HashMap<String, Vec<String>> = HashMap::new();
         let mut seen_docs = HashSet::new();
         for w in &plan.evidence {
             if !valid_source_id(&w.source) || w.document.is_empty() || w.document.len() > 512 {
@@ -1277,19 +1485,23 @@ impl Engine {
                         wanted_ids.insert(r.id);
                     }
                 }
-                wanted_prefixes.push((w.source.clone(), format!("{doc_ident}-")));
+                wanted_prefixes
+                    .entry(w.source.clone())
+                    .or_default()
+                    .push(format!("{doc_ident}-"));
             }
         }
 
-        let selected_heads: Vec<Head> = fresh
+        let mut selected_heads: Vec<Head> = fresh
             .into_iter()
             .filter(|h| {
                 wanted_ids.contains(&h.id)
                     || wanted_prefixes
-                        .iter()
-                        .any(|(src, pfx)| h.source_id == *src && h.id.starts_with(pfx))
+                        .get(&h.source_id)
+                        .is_some_and(|pfxs| pfxs.iter().any(|pfx| h.id.starts_with(pfx)))
             })
             .collect();
+        selected_heads.sort_by(|x, y| x.version.cmp(&y.version));
 
         let mut out = Vec::with_capacity(selected_heads.len());
         let mut visited = 0usize;

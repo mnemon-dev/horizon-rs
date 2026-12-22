@@ -156,37 +156,103 @@ fn normalize_hz_fact_time(raw: &str) -> String {
     }
 }
 
-fn has_evidence_clock(records: &[String], origins: Option<&HashMap<String, String>>) -> bool {
+trait OriginClockMap {
+    fn lookup_origin(&self, id: &str) -> Option<&str>;
+}
+
+impl OriginClockMap for HashMap<String, String> {
+    #[inline]
+    fn lookup_origin(&self, id: &str) -> Option<&str> {
+        self.get(id).map(|s| s.as_str())
+    }
+}
+
+impl OriginClockMap for BTreeMap<String, SourceProgress> {
+    #[inline]
+    fn lookup_origin(&self, id: &str) -> Option<&str> {
+        self.get(id)
+            .filter(|p| !p.failed)
+            .map(|p| p.event_at.as_str())
+    }
+}
+
+#[inline]
+fn parse_event_at_nanos(s: &str) -> Option<i128> {
+    if s.is_empty() {
+        return None;
+    }
+    crate::types::parse_go_rfc3339_nano(s).map(|t| {
+        (t.utc.timestamp() as i128) * 1_000_000_000 + (t.utc.timestamp_subsec_nanos() as i128)
+    })
+}
+
+#[inline]
+fn compare_precomputed_event_at(
+    (sa, na): (&str, Option<i128>),
+    (sb, nb): (&str, Option<i128>),
+) -> Ordering {
+    if sa == sb {
+        return Ordering::Equal;
+    }
+    match (na, nb) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => sa.cmp(sb),
+    }
+}
+
+fn has_evidence_clock<M: OriginClockMap>(records: &[String], origins: Option<&M>) -> bool {
     let Some(map) = origins else {
         return false;
     };
-    records.iter().any(|id| map.contains_key(id))
+    records.iter().any(|id| map.lookup_origin(id).is_some())
 }
 
-fn resolve_fact_origin_time_refs(
+fn resolve_best_origin_ref<'a, M: OriginClockMap>(
     records: &[String],
-    date: &str,
-    origins: Option<&HashMap<String, String>>,
-) -> String {
-    let mut best = String::new();
-    if let Some(map) = origins {
-        for rid in records {
-            if let Some(ts) = map.get(rid) {
-                if !ts.is_empty() && compare_event_at(ts, &best) == Ordering::Greater {
-                    best = ts.clone();
+    origins: &'a M,
+) -> (&'a str, Option<i128>, bool) {
+    let mut best_str = "";
+    let mut best_nanos: Option<i128> = None;
+    let mut has_clock = false;
+    for rid in records {
+        if let Some(ts) = origins.lookup_origin(rid) {
+            has_clock = true;
+            if !ts.is_empty() {
+                let ts_nanos = parse_event_at_nanos(ts);
+                if compare_precomputed_event_at((ts, ts_nanos), (best_str, best_nanos))
+                    == Ordering::Greater
+                {
+                    best_str = ts;
+                    best_nanos = ts_nanos;
                 }
             }
         }
     }
-    if !best.is_empty() || has_evidence_clock(records, origins) {
-        return best;
+    (best_str, best_nanos, has_clock)
+}
+
+fn resolve_fact_origin_time_refs<M: OriginClockMap>(
+    records: &[String],
+    date: &str,
+    origins: Option<&M>,
+) -> String {
+    if let Some(map) = origins {
+        let (best_str, _, has_clock) = resolve_best_origin_ref(records, map);
+        if !best_str.is_empty() || has_clock {
+            return best_str.to_string();
+        }
     }
     normalize_hz_fact_time(date)
 }
 
-fn missing_clock(fv: &FactValue, origins: Option<&HashMap<String, String>>) -> bool {
-    has_evidence_clock(&fv.records, origins)
-        && resolve_fact_origin_time_refs(&fv.records, &fv.date, origins).is_empty()
+fn missing_clock<M: OriginClockMap>(fv: &FactValue, origins: Option<&M>) -> bool {
+    let Some(map) = origins else {
+        return false;
+    };
+    let (best_str, _, has_clock) = resolve_best_origin_ref(&fv.records, map);
+    has_clock && best_str.is_empty()
 }
 
 fn legacy_composite_restatement(prev_val: &str, next_val: &str) -> bool {
@@ -230,9 +296,9 @@ fn merge_unique_strings(a: &[String], b: &[String]) -> Vec<String> {
     out
 }
 
-fn ordered_fact_values(
+fn ordered_fact_values<M: OriginClockMap>(
     input: &[FactValue],
-    origins: Option<&HashMap<String, String>>,
+    origins: Option<&M>,
 ) -> Vec<FactValue> {
     if input.len() <= 1 {
         let mut out = input.to_vec();
@@ -329,28 +395,40 @@ fn ordered_fact_values(
 }
 
 pub fn normalize_fact_value_chain(input: &[FactValue]) -> Vec<FactValue> {
-    ordered_fact_values(input, None)
+    ordered_fact_values::<HashMap<String, String>>(input, None)
 }
 
-fn order_evidence<T, F>(items: &mut [T], origins: &HashMap<String, String>, refs: F)
+fn order_evidence<T: Clone, M: OriginClockMap, F>(items: &mut [T], origins: &M, refs: F)
 where
     F: Fn(&T) -> &[String],
 {
-    let cmp = |a: &T, b: &T| -> Ordering {
-        let sa = resolve_fact_origin_time_refs(refs(a), "", Some(origins));
-        let sb = resolve_fact_origin_time_refs(refs(b), "", Some(origins));
-        let c = compare_event_at(&sa, &sb);
+    let len = items.len();
+    if len <= 1 {
+        return;
+    }
+    let keys: Vec<(&str, Option<i128>)> = items
+        .iter()
+        .map(|item| {
+            let (s, nanos, _) = resolve_best_origin_ref(refs(item), origins);
+            (s, nanos)
+        })
+        .collect();
+    let cmp_idx = |a: usize, b: usize| -> Ordering {
+        let c = compare_precomputed_event_at(keys[a], keys[b]);
         if c != Ordering::Equal {
             c
         } else {
-            refs(a).cmp(refs(b))
+            refs(&items[a]).cmp(refs(&items[b]))
         }
     };
-    let is_sorted = items
-        .windows(2)
-        .all(|w| cmp(&w[0], &w[1]) != Ordering::Greater);
+    let is_sorted = (0..len - 1).all(|i| cmp_idx(i, i + 1) != Ordering::Greater);
     if !is_sorted {
-        items.sort_by(cmp);
+        let mut perm: Vec<usize> = (0..len).collect();
+        perm.sort_by(|&a, &b| cmp_idx(a, b));
+        let orig = items.to_vec();
+        for (dst_idx, &src_idx) in perm.iter().enumerate() {
+            items[dst_idx] = orig[src_idx].clone();
+        }
     }
 }
 
@@ -363,46 +441,59 @@ fn short_identity(parts: &[&str]) -> String {
     hex::encode(&h[..16])
 }
 
-struct EntryAllocator {
+struct BorrowEntryAllocator<'a> {
     scope: String,
-    parent: String,
-    seen: HashSet<String>,
-    slots: HashMap<String, usize>,
+    parent: &'a str,
+    seen_existing: HashSet<&'a str>,
+    seen_generated: HashSet<String>,
+    slots: HashMap<&'a str, usize>,
 }
 
-impl EntryAllocator {
-    fn new(scope: String, parent: String) -> Self {
+impl<'a> BorrowEntryAllocator<'a> {
+    fn new(scope: String, parent: &'a str, cap: usize) -> Self {
         Self {
             scope,
             parent,
-            seen: HashSet::new(),
+            seen_existing: HashSet::with_capacity(cap),
+            seen_generated: HashSet::new(),
             slots: HashMap::new(),
         }
     }
 
-    fn assign(&mut self, id: &mut String, kind: &str, refs: &[String]) -> StoreResult<()> {
+    fn validate_or_generate(
+        &mut self,
+        existing_id: &'a str,
+        kind: &str,
+        refs: &'a [String],
+    ) -> StoreResult<Option<String>> {
         let prefix = format!("{}:{kind}:", self.scope);
-        if id.is_empty() {
+        if existing_id.is_empty() {
             let origin = refs.first().map(|s| s.as_str()).unwrap_or("");
             let mut n = self.slots.get(origin).copied().unwrap_or(0);
-            loop {
-                *id = format!(
-                    "{prefix}u{}.{n}",
-                    short_identity(&[&self.parent, origin])
-                );
+            let assigned = loop {
+                let cand = format!("{prefix}u{}.{n}", short_identity(&[self.parent, origin]));
                 n += 1;
-                if !self.seen.contains(id.as_str()) {
-                    break;
+                if !self.seen_existing.contains(cand.as_str())
+                    && !self.seen_generated.contains(cand.as_str())
+                {
+                    break cand;
                 }
+            };
+            self.slots.insert(origin, n);
+            self.seen_generated.insert(assigned.clone());
+            Ok(Some(assigned))
+        } else {
+            if !existing_id.starts_with(&prefix)
+                || existing_id.len() == prefix.len()
+                || self.seen_generated.contains(existing_id)
+                || !self.seen_existing.insert(existing_id)
+            {
+                return Err(StoreError::other(
+                    "duplicate or out-of-scope timeline identity",
+                ));
             }
-            self.slots.insert(origin.to_string(), n);
+            Ok(None)
         }
-        if !id.starts_with(&prefix) || id.len() == prefix.len() || !self.seen.insert(id.clone()) {
-            return Err(StoreError::other(
-                "duplicate or out-of-scope timeline identity",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -429,7 +520,14 @@ fn marshal_timeline(
 ) -> StoreResult<String> {
     scope.source_ids.clear();
     state.bind_identities(scope, parent)?;
-    Ok(serde_json::to_string(state)?)
+    let est_cap = 256
+        + state.memory.threads.len() * 96
+        + state.memory.events.len() * 160
+        + state.memory.facts.len() * 160
+        + state.memory.directives.len() * 128;
+    let mut buf = Vec::with_capacity(est_cap);
+    serde_json::to_writer(&mut buf, state)?;
+    Ok(String::from_utf8(buf).expect("serde_json produces valid UTF-8"))
 }
 
 impl TimelineState {
@@ -440,14 +538,14 @@ impl TimelineState {
                 self.format
             )));
         }
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::with_capacity(self.memory.fact_order.len());
         for key in &self.memory.fact_order {
             let valid = self
                 .memory
                 .facts
                 .get(key)
                 .is_some_and(|vals| !vals.is_empty());
-            if !seen.insert(key.clone()) || !valid {
+            if !seen.insert(key.as_str()) || !valid {
                 return Err(StoreError::other(
                     "timelines fact order does not match its facts",
                 ));
@@ -466,51 +564,77 @@ impl TimelineState {
         if self.source_processed.is_empty() {
             return;
         }
-        let mut origins = HashMap::with_capacity(self.source_processed.len());
-        for (id, p) in &self.source_processed {
-            if !p.failed {
-                origins.insert(id.clone(), p.event_at.clone());
-            }
-        }
+        let origins = &self.source_processed;
         for values in self.memory.facts.values_mut() {
             if values.len() > 1
-                || (values.len() == 1 && missing_clock(&values[0], Some(&origins)))
+                || (values.len() == 1 && missing_clock(&values[0], Some(origins)))
             {
-                *values = ordered_fact_values(values, Some(&origins));
+                *values = ordered_fact_values(values, Some(origins));
             }
         }
-        order_evidence(&mut self.memory.events, &origins, |e| &e.records);
-        order_evidence(&mut self.memory.directives, &origins, |d| &d.records);
+        order_evidence(&mut self.memory.events, origins, |e| &e.records);
+        order_evidence(&mut self.memory.directives, origins, |d| &d.records);
     }
 
     pub fn bind_identities(&mut self, mut scope: Scope, parent: &str) -> StoreResult<()> {
         scope.source_ids.clear();
         let ws = hz_workspace_id_for_scope(&scope);
-        let mut alloc = EntryAllocator::new(ws, parent.to_string());
-        let keys = ordered_fact_keys(&self.memory);
-        if self.memory.facts.len() != keys.len() {
+        let use_fact_order = !self.memory.fact_order.is_empty();
+        if use_fact_order && self.memory.facts.len() != self.memory.fact_order.len() {
             return Err(StoreError::other("invalid timeline fact order"));
         }
-        let mut staged_events = self.memory.events.clone();
-        for ev in &mut staged_events {
-            alloc.assign(&mut ev.event_id, "ev", &ev.records)?;
-        }
-        let mut next_facts = BTreeMap::new();
-        for key in &keys {
-            if next_facts.contains_key(key) {
-                return Err(StoreError::other("duplicate timeline fact key"));
+
+        let mut event_updates: Vec<(usize, String)> = Vec::new();
+        let mut fact_updates: Vec<(String, usize, String)> = Vec::new();
+        {
+            let cap = self.memory.events.len() + self.memory.facts.len();
+            let mut alloc = BorrowEntryAllocator::new(ws, parent, cap);
+            for (ev_idx, ev) in self.memory.events.iter().enumerate() {
+                if let Some(new_id) =
+                    alloc.validate_or_generate(&ev.event_id, "ev", &ev.records)?
+                {
+                    event_updates.push((ev_idx, new_id));
+                }
             }
-            let Some(existing_vals) = self.memory.facts.get(key) else {
-                return Err(StoreError::other("unknown timeline fact key"));
-            };
-            let mut vs = existing_vals.clone();
-            for fv in &mut vs {
-                alloc.assign(&mut fv.fact_id, "fact", &fv.records)?;
+            if use_fact_order {
+                let mut seen_keys: HashSet<&str> =
+                    HashSet::with_capacity(self.memory.fact_order.len());
+                for key in &self.memory.fact_order {
+                    if !seen_keys.insert(key.as_str()) {
+                        return Err(StoreError::other("duplicate timeline fact key"));
+                    }
+                    let Some(existing_vals) = self.memory.facts.get(key) else {
+                        return Err(StoreError::other("unknown timeline fact key"));
+                    };
+                    for (v_idx, fv) in existing_vals.iter().enumerate() {
+                        if let Some(new_id) =
+                            alloc.validate_or_generate(&fv.fact_id, "fact", &fv.records)?
+                        {
+                            fact_updates.push((key.clone(), v_idx, new_id));
+                        }
+                    }
+                }
+            } else {
+                for (key, existing_vals) in &self.memory.facts {
+                    for (v_idx, fv) in existing_vals.iter().enumerate() {
+                        if let Some(new_id) =
+                            alloc.validate_or_generate(&fv.fact_id, "fact", &fv.records)?
+                        {
+                            fact_updates.push((key.clone(), v_idx, new_id));
+                        }
+                    }
+                }
             }
-            next_facts.insert(key.clone(), vs);
         }
-        self.memory.events = staged_events;
-        self.memory.facts = next_facts;
+
+        for (ev_idx, new_id) in event_updates {
+            self.memory.events[ev_idx].event_id = new_id;
+        }
+        for (key, v_idx, new_id) in fact_updates {
+            if let Some(vs) = self.memory.facts.get_mut(&key) {
+                vs[v_idx].fact_id = new_id;
+            }
+        }
         Ok(())
     }
 
@@ -945,21 +1069,24 @@ fn validate_bindings(tx: &Transaction<'_>, ws: &str, m: &TimelineMemory) -> Stor
     Ok(())
 }
 
-struct HzThreadRow {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HzThreadRow {
     thread_id: String,
     workspace_id: String,
     title: String,
     updated_at: String,
 }
 
-struct HzEventRow {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HzEventRow {
     event_id: String,
     thread_id: String,
     event_date: String,
     summary: String,
 }
 
-struct HzFactRow {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HzFactRow {
     fact_id: String,
     workspace_id: String,
     key: String,
@@ -969,7 +1096,8 @@ struct HzFactRow {
     updated_at: String,
 }
 
-struct HzDirectiveRow {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HzDirectiveRow {
     directive_id: String,
     workspace_id: String,
     thread_id: String,
@@ -982,6 +1110,49 @@ struct HzEvidenceRow {
     target_kind: &'static str,
     target_id: String,
     chunk_id: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CachedFactKeyProjection {
+    pub raw_vals: Vec<FactValue>,
+    pub rows: Vec<HzFactRow>,
+    pub refs_by_fact: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CachedWorkspaceHzProjection {
+    pub last_timeline_token: String,
+    pub last_raw_rev: i64,
+    pub last_max_seq: i64,
+    pub raw_threads: Vec<Thread>,
+    pub raw_events: Vec<Event>,
+    pub raw_directives: Vec<Directive>,
+    pub threads: HashMap<String, HzThreadRow>,
+    pub events: HashMap<String, HzEventRow>,
+    pub event_refs: HashMap<String, Vec<String>>,
+    pub non_fact_evidence_counts: HashMap<(&'static str, String, String), usize>,
+    pub fact_keys_map: HashMap<Arc<str>, Arc<CachedFactKeyProjection>>,
+    pub directives: HashMap<String, HzDirectiveRow>,
+    pub settled_source_processed_ids: Arc<HashSet<String>>,
+    pub settled_ids: Arc<HashSet<String>>,
+    pub origin_time_by_ref: Arc<HashMap<String, String>>,
+    pub known_missing_refs: Arc<HashSet<String>>,
+}
+
+#[derive(Default)]
+pub(crate) struct SlotHzProjectionCache {
+    pub by_workspace: HashMap<String, Arc<CachedWorkspaceHzProjection>>,
+}
+
+impl SlotHzProjectionCache {
+    pub fn clear(&mut self) {
+        self.by_workspace.clear();
+    }
+}
+
+pub(crate) struct PendingHzProjectionCommit {
+    pub ws_id: String,
+    pub state: Arc<CachedWorkspaceHzProjection>,
 }
 
 fn scoped_hz_thread_key(ws_id: &str, raw_id: &str) -> String {
@@ -1558,15 +1729,1037 @@ fn sync_hz_records_consolidated_flags_tx(
     Ok(())
 }
 
+fn read_tx_raw_rev_and_seq(tx: &Transaction<'_>) -> (i64, i64) {
+    let rev = tx
+        .prepare_cached("SELECT value FROM meta WHERE key='revision'")
+        .ok()
+        .and_then(|mut s| s.query_row([], |r| r.get::<_, String>(0)).ok())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let seq = tx
+        .prepare_cached("SELECT value FROM meta WHERE key='seq'")
+        .ok()
+        .and_then(|mut s| s.query_row([], |r| r.get::<_, String>(0)).ok())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    (rev, seq)
+}
+
+fn inspect_delta_records_since_tx(
+    tx: &Transaction<'_>,
+    last_raw_rev: i64,
+    last_max_seq: i64,
+    cur_raw_rev: i64,
+) -> Option<HashSet<String>> {
+    if cur_raw_rev < last_raw_rev {
+        return None;
+    }
+    if cur_raw_rev == last_raw_rev {
+        return Some(HashSet::new());
+    }
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT id, seq, rev_to FROM record_versions WHERE rev_from > ?1",
+        )
+        .ok()?;
+    let mut rows = stmt.query(params![last_raw_rev]).ok()?;
+    let mut added_ids = HashSet::new();
+    while let Some(row) = rows.next().ok()? {
+        let id: String = row.get(0).ok()?;
+        let seq: i64 = row.get(1).ok()?;
+        let rev_to: Option<i64> = row.get(2).ok()?;
+        if rev_to.is_some() || seq <= last_max_seq {
+            // A record was replaced or deleted between last_raw_rev and cur_raw_rev;
+            // fall back to full sync so consolidated/evidence invariants stay 100% exact.
+            return None;
+        }
+        added_ids.insert(id);
+    }
+    if added_ids.is_empty() {
+        // Pure-delete PutRequest advanced revision without inserting new versions.
+        return None;
+    }
+    Some(added_ids)
+}
+
+fn project_one_fact_key(
+    ws_id: &str,
+    now: &str,
+    key: &str,
+    raw_vals: &[FactValue],
+    origin_time_by_ref: &HashMap<String, String>,
+    prev_rows_opt: Option<&[HzFactRow]>,
+) -> CachedFactKeyProjection {
+    let mut vals = ordered_fact_values(raw_vals, Some(origin_time_by_ref));
+    let mut current = current_fact_index(&vals);
+    if current >= 0 && (current as usize) != vals.len() - 1 {
+        let active = vals.remove(current as usize);
+        vals.push(active);
+        current = (vals.len() - 1) as isize;
+    }
+    let mut rows = Vec::with_capacity(vals.len());
+    let mut refs_by_fact = Vec::with_capacity(vals.len());
+    let mut prev_fact_id = String::new();
+    for (idx, fv) in vals.iter().enumerate() {
+        let fact_id = fv.fact_id.clone();
+        let status = if (idx as isize) != current {
+            "superseded"
+        } else if fv.conflict {
+            "proposed"
+        } else {
+            "confirmed"
+        };
+        let supersedes = if idx > 0 {
+            prev_fact_id.clone()
+        } else {
+            String::new()
+        };
+        let mut updated_at =
+            resolve_fact_origin_time_refs(&fv.records, &fv.date, Some(origin_time_by_ref));
+        if updated_at.is_empty() && !has_evidence_clock(&fv.records, Some(origin_time_by_ref)) {
+            updated_at = prev_rows_opt
+                .and_then(|old_rows| old_rows.iter().find(|r| r.fact_id == fact_id))
+                .filter(|old| {
+                    old.workspace_id == ws_id
+                        && old.key == key
+                        && old.value == fv.value
+                        && old.status == status
+                        && old.supersedes == supersedes
+                        && !old.updated_at.is_empty()
+                })
+                .map(|old| old.updated_at.clone())
+                .unwrap_or_else(|| now.to_string());
+        }
+        rows.push(HzFactRow {
+            fact_id: fact_id.clone(),
+            workspace_id: ws_id.to_string(),
+            key: key.to_string(),
+            value: fv.value.clone(),
+            status: status.to_string(),
+            supersedes,
+            updated_at,
+        });
+        let refs_non_empty: Vec<String> = fv
+            .records
+            .iter()
+            .filter(|r| !r.is_empty())
+            .cloned()
+            .collect();
+        refs_by_fact.push((fact_id.clone(), refs_non_empty));
+        prev_fact_id = fact_id;
+    }
+    CachedFactKeyProjection {
+        raw_vals: raw_vals.to_vec(),
+        rows,
+        refs_by_fact,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn build_non_fact_projection(
+    ws_id: &str,
+    now: &str,
+    mem: &TimelineMemory,
+    origin_time_by_ref: &HashMap<String, String>,
+    prev_opt: Option<&CachedWorkspaceHzProjection>,
+) -> (
+    HashMap<String, HzThreadRow>,
+    HashMap<String, HzEventRow>,
+    HashMap<String, Vec<String>>,
+    HashMap<String, HzDirectiveRow>,
+    HashMap<(&'static str, String, String), usize>,
+) {
+    let mut threads: HashMap<String, HzThreadRow> = HashMap::with_capacity(mem.threads.len() + 4);
+    let mut known_threads: HashSet<String> = HashSet::with_capacity(mem.threads.len() + 8);
+    for th in &mem.threads {
+        let tid = scoped_hz_thread_key(ws_id, &th.id);
+        known_threads.insert(tid.clone());
+        let upd = prev_opt
+            .and_then(|p| p.threads.get(&tid))
+            .filter(|old| old.workspace_id == ws_id && old.title == th.title)
+            .map(|old| old.updated_at.clone())
+            .unwrap_or_else(|| now.to_string());
+        threads.insert(
+            tid.clone(),
+            HzThreadRow {
+                thread_id: tid,
+                workspace_id: ws_id.to_string(),
+                title: th.title.clone(),
+                updated_at: upd,
+            },
+        );
+    }
+
+    let mut events: HashMap<String, HzEventRow> = HashMap::with_capacity(mem.events.len());
+    let mut event_refs: HashMap<String, Vec<String>> = HashMap::with_capacity(mem.events.len());
+    let ev_cap = mem.events.len() * 4 + mem.directives.len() * 2;
+    let mut non_fact_evidence: HashMap<(&'static str, String, String), usize> =
+        HashMap::with_capacity(ev_cap);
+
+    for ev in &mem.events {
+        let tid = scoped_hz_thread_key(ws_id, &ev.thread);
+        if known_threads.insert(tid.clone()) {
+            let upd = prev_opt
+                .and_then(|p| p.threads.get(&tid))
+                .filter(|old| old.workspace_id == ws_id && old.title == ev.thread)
+                .map(|old| old.updated_at.clone())
+                .unwrap_or_else(|| now.to_string());
+            threads.insert(
+                tid.clone(),
+                HzThreadRow {
+                    thread_id: tid.clone(),
+                    workspace_id: ws_id.to_string(),
+                    title: ev.thread.clone(),
+                    updated_at: upd,
+                },
+            );
+        }
+        let ev_id = ev.event_id.clone();
+        let ev_date = resolve_event_date(ev, origin_time_by_ref);
+        events.insert(
+            ev_id.clone(),
+            HzEventRow {
+                event_id: ev_id.clone(),
+                thread_id: tid.clone(),
+                event_date: ev_date,
+                summary: ev.text.clone(),
+            },
+        );
+        let mut refs_non_empty = Vec::with_capacity(ev.records.len());
+        for rec_id in &ev.records {
+            if rec_id.is_empty() {
+                continue;
+            }
+            refs_non_empty.push(rec_id.clone());
+            *non_fact_evidence
+                .entry(("event", ev_id.clone(), rec_id.clone()))
+                .or_insert(0) += 1;
+            *non_fact_evidence
+                .entry(("thread", tid.clone(), rec_id.clone()))
+                .or_insert(0) += 1;
+        }
+        event_refs.insert(ev_id, refs_non_empty);
+    }
+
+    let mut directives: HashMap<String, HzDirectiveRow> =
+        HashMap::with_capacity(mem.directives.len());
+    let mut seen_dir_ev: HashSet<(String, String)> =
+        HashSet::with_capacity(mem.directives.len() * 2);
+    for d in &mem.directives {
+        let txt = d.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        let dir_id = stable_hz_directive_id(ws_id, txt);
+        let th_trimmed = d.thread.trim();
+        let thread_id = if th_trimmed.is_empty() {
+            String::new()
+        } else {
+            scoped_hz_thread_key(ws_id, th_trimmed)
+        };
+        let date_str = d.date.trim().to_string();
+        let mut updated_at = resolve_directive_origin_time(d, origin_time_by_ref, "");
+        if updated_at.is_empty()
+            && !has_evidence_clock(&d.records, Some(origin_time_by_ref))
+            && normalize_hz_fact_time(&d.date).is_empty()
+        {
+            updated_at = prev_opt
+                .and_then(|p| p.directives.get(&dir_id))
+                .filter(|old| {
+                    old.workspace_id == ws_id
+                        && old.thread_id == thread_id
+                        && old.text == txt
+                        && old.date == date_str
+                        && !old.updated_at.is_empty()
+                })
+                .map(|old| old.updated_at.clone())
+                .unwrap_or_else(|| now.to_string());
+        }
+        directives.insert(
+            dir_id.clone(),
+            HzDirectiveRow {
+                directive_id: dir_id.clone(),
+                workspace_id: ws_id.to_string(),
+                thread_id,
+                text: txt.to_string(),
+                date: date_str,
+                updated_at,
+            },
+        );
+        for raw_rec_id in &d.records {
+            let rec_id = raw_rec_id.trim();
+            if rec_id.is_empty() {
+                continue;
+            }
+            if seen_dir_ev.insert((dir_id.clone(), rec_id.to_string())) {
+                *non_fact_evidence
+                    .entry(("directive", dir_id.clone(), rec_id.to_string()))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    (threads, events, event_refs, directives, non_fact_evidence)
+}
+
+fn seed_full_cached_hz_projection(
+    ws_id: &str,
+    now: &str,
+    next_token: &str,
+    cur_raw_rev: i64,
+    cur_max_seq: i64,
+    state: &TimelineState,
+    fact_keys: &[String],
+    cited_refs: &[String],
+    origin_time_by_ref: HashMap<String, String>,
+) -> Arc<CachedWorkspaceHzProjection> {
+    let mut missing = HashSet::new();
+    for r in cited_refs {
+        if !origin_time_by_ref.contains_key(r) {
+            missing.insert(r.clone());
+        }
+    }
+    let (threads, events, event_refs, directives, non_fact_evidence_counts) =
+        build_non_fact_projection(ws_id, now, &state.memory, &origin_time_by_ref, None);
+    let mut fact_keys_map: HashMap<Arc<str>, Arc<CachedFactKeyProjection>> =
+        HashMap::with_capacity(fact_keys.len());
+    for key in fact_keys {
+        let raw_vals = state
+            .memory
+            .facts
+            .get(key)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let entry = project_one_fact_key(ws_id, now, key, raw_vals, &origin_time_by_ref, None);
+        fact_keys_map.insert(Arc::<str>::from(key.as_str()), Arc::new(entry));
+    }
+    let sp_ids: HashSet<String> = state
+        .source_processed
+        .iter()
+        .filter(|(id, p)| !p.failed && !id.is_empty())
+        .map(|(id, _)| id.clone())
+        .collect();
+    let settled_ids: HashSet<String> = collect_settled_record_id_slice(state, fact_keys)
+        .into_iter()
+        .collect();
+
+    Arc::new(CachedWorkspaceHzProjection {
+        last_timeline_token: next_token.to_string(),
+        last_raw_rev: cur_raw_rev,
+        last_max_seq: cur_max_seq,
+        raw_threads: state.memory.threads.clone(),
+        raw_events: state.memory.events.clone(),
+        raw_directives: state.memory.directives.clone(),
+        threads,
+        events,
+        event_refs,
+        non_fact_evidence_counts,
+        fact_keys_map,
+        directives,
+        settled_source_processed_ids: Arc::new(sp_ids),
+        settled_ids: Arc::new(settled_ids),
+        origin_time_by_ref: Arc::new(origin_time_by_ref),
+        known_missing_refs: Arc::new(missing),
+    })
+}
+
+fn diff_evidence_counts_tx(
+    tx: &Transaction<'_>,
+    old_counts: &HashMap<(&'static str, String, String), usize>,
+    new_counts: &HashMap<(&'static str, String, String), usize>,
+) -> StoreResult<()> {
+    if old_counts.is_empty() && new_counts.is_empty() {
+        return Ok(());
+    }
+    let mut del_ev = tx
+        .prepare_cached(
+            "DELETE FROM hz_evidence WHERE target_kind = ?1 AND target_id = ?2 AND chunk_id = ?3",
+        )
+        .map_err(|e| StoreError::other(format!("prepare delete hz_evidence: {e}")))?;
+    let mut ins_ev = tx
+        .prepare_cached(
+            "INSERT INTO hz_evidence(target_kind, target_id, chunk_id) VALUES (?1, ?2, ?3)",
+        )
+        .map_err(|e| StoreError::other(format!("prepare insert hz_evidence: {e}")))?;
+
+    for (key, &old_cnt) in old_counts {
+        let new_cnt = new_counts.get(key).copied().unwrap_or(0);
+        if new_cnt < old_cnt {
+            del_ev
+                .execute(params![key.0, key.1, key.2])
+                .map_err(|e| StoreError::other(format!("delete hz_evidence: {e}")))?;
+            for _ in 0..new_cnt {
+                ins_ev
+                    .execute(params![key.0, key.1, key.2])
+                    .map_err(|e| StoreError::other(format!("insert hz_evidence: {e}")))?;
+            }
+        }
+    }
+    for (key, &new_cnt) in new_counts {
+        let old_cnt = old_counts.get(key).copied().unwrap_or(0);
+        if new_cnt > old_cnt {
+            for _ in 0..(new_cnt - old_cnt) {
+                ins_ev
+                    .execute(params![key.0, key.1, key.2])
+                    .map_err(|e| StoreError::other(format!("insert hz_evidence: {e}")))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_apply_per_key_incremental_hz_tx(
+    tx: &Transaction<'_>,
+    ws_id: &str,
+    now: &str,
+    next_token: &str,
+    cur_raw_rev: i64,
+    cur_max_seq: i64,
+    state: &TimelineState,
+    prev: &Arc<CachedWorkspaceHzProjection>,
+    newly_appended_ids: &HashSet<String>,
+) -> StoreResult<Option<Arc<CachedWorkspaceHzProjection>>> {
+    for r in newly_appended_ids {
+        if prev.known_missing_refs.contains(r) {
+            return Ok(None);
+        }
+    }
+
+    let mem = &state.memory;
+    let non_fact_changed = mem.threads != prev.raw_threads
+        || mem.events != prev.raw_events
+        || mem.directives != prev.raw_directives;
+
+    let mut removed_fact_keys: Vec<Arc<str>> = Vec::new();
+    for old_k in prev.fact_keys_map.keys() {
+        if !mem.facts.contains_key(old_k.as_ref()) {
+            removed_fact_keys.push(Arc::clone(old_k));
+        }
+    }
+
+    let mut dirty_fact_keys: Vec<&String> = Vec::new();
+    let mut fact_records_may_have_shrunk = !removed_fact_keys.is_empty();
+    for (k, vals) in &mem.facts {
+        match prev.fact_keys_map.get(k.as_str()) {
+            Some(old_entry) if old_entry.raw_vals == *vals => {}
+            Some(old_entry) => {
+                dirty_fact_keys.push(k);
+                if !fact_records_may_have_shrunk {
+                    for old_fv in &old_entry.raw_vals {
+                        for old_r in &old_fv.records {
+                            if !old_r.is_empty()
+                                && !vals.iter().any(|nfv| nfv.records.contains(old_r))
+                            {
+                                fact_records_may_have_shrunk = true;
+                                break;
+                            }
+                        }
+                        if fact_records_may_have_shrunk {
+                            break;
+                        }
+                    }
+                }
+            }
+            None => {
+                dirty_fact_keys.push(k);
+            }
+        }
+    }
+
+    // Collect only brand-new cited refs from changed components that are neither in
+    // `prev.origin_time_by_ref` nor in `prev.known_missing_refs`.
+    let mut to_fetch_set: HashSet<String> = HashSet::new();
+    let mut to_fetch: Vec<String> = Vec::new();
+    let mut maybe_queue_ref = |rid: &str| {
+        if !rid.is_empty()
+            && !prev.origin_time_by_ref.contains_key(rid)
+            && !prev.known_missing_refs.contains(rid)
+            && !to_fetch_set.contains(rid)
+        {
+            let owned = rid.to_string();
+            to_fetch_set.insert(owned.clone());
+            to_fetch.push(owned);
+        }
+    };
+    if non_fact_changed {
+        for ev in &mem.events {
+            for r in &ev.records {
+                maybe_queue_ref(r);
+            }
+        }
+        for d in &mem.directives {
+            for r in &d.records {
+                maybe_queue_ref(r.trim());
+            }
+        }
+    }
+    for &k in &dirty_fact_keys {
+        if let Some(vals) = mem.facts.get(k) {
+            for fv in vals {
+                for r in &fv.records {
+                    maybe_queue_ref(r);
+                }
+            }
+        }
+    }
+
+    let (next_origins_arc, next_missing_arc) = if to_fetch.is_empty() {
+        (
+            Arc::clone(&prev.origin_time_by_ref),
+            Arc::clone(&prev.known_missing_refs),
+        )
+    } else {
+        let fetched = load_hz_origin_time_for_refs_tx(tx, &to_fetch);
+        let next_origins = if fetched.is_empty() {
+            Arc::clone(&prev.origin_time_by_ref)
+        } else {
+            let mut m = (*prev.origin_time_by_ref).clone();
+            for (k, v) in &fetched {
+                m.insert(k.clone(), v.clone());
+            }
+            Arc::new(m)
+        };
+        let mut newly_missing = Vec::new();
+        for r in to_fetch {
+            if !fetched.contains_key(&r) {
+                newly_missing.push(r);
+            }
+        }
+        let next_missing = if newly_missing.is_empty() {
+            Arc::clone(&prev.known_missing_refs)
+        } else {
+            let mut s = (*prev.known_missing_refs).clone();
+            for r in newly_missing {
+                s.insert(r);
+            }
+            Arc::new(s)
+        };
+        (next_origins, next_missing)
+    };
+
+    // Validate identity bindings on changed events & dirty/removed facts in O(Delta)!
+    if mem.events != prev.raw_events {
+        let mut next_ev_map: HashMap<&str, (&str, &[String])> =
+            HashMap::with_capacity(mem.events.len());
+        for ev in &mem.events {
+            next_ev_map.insert(
+                ev.event_id.as_str(),
+                (ev.text.as_str(), ev.records.as_slice()),
+            );
+        }
+        for (ev_id, old_ev) in &prev.events {
+            let Some((b_text, b_refs)) = next_ev_map.get(ev_id.as_str()) else {
+                continue;
+            };
+            if old_ev.summary != *b_text {
+                return Err(StoreError::other("timeline identity cannot be reassigned"));
+            }
+            if let Some(old_refs) = prev.event_refs.get(ev_id) {
+                if !old_refs.is_empty() && !old_refs.iter().any(|c| b_refs.contains(c)) {
+                    return Err(StoreError::other(
+                        "timeline identity lost its original witnesses",
+                    ));
+                }
+            }
+        }
+    }
+
+    if !removed_fact_keys.is_empty() || !dirty_fact_keys.is_empty() {
+        let mut dirty_next_facts: HashMap<&str, (&str, &[String])> = HashMap::new();
+        for &k in &dirty_fact_keys {
+            if let Some(vs) = mem.facts.get(k) {
+                for v in vs {
+                    dirty_next_facts.insert(
+                        v.fact_id.as_str(),
+                        (v.value.as_str(), v.records.as_slice()),
+                    );
+                }
+            }
+        }
+        if !dirty_next_facts.is_empty() {
+            let check_old_entry = |old_entry: &CachedFactKeyProjection| -> StoreResult<()> {
+                for (row_idx, old_fact) in old_entry.rows.iter().enumerate() {
+                    let Some((b_text, b_refs)) = dirty_next_facts.get(old_fact.fact_id.as_str())
+                    else {
+                        continue;
+                    };
+                    if old_fact.value != *b_text {
+                        return Err(StoreError::other("timeline identity cannot be reassigned"));
+                    }
+                    let old_refs = &old_entry.refs_by_fact[row_idx].1;
+                    if !old_refs.is_empty() && !old_refs.iter().any(|c| b_refs.contains(c)) {
+                        return Err(StoreError::other(
+                            "timeline identity lost its original witnesses",
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            for rem_k in &removed_fact_keys {
+                if let Some(old_entry) = prev.fact_keys_map.get(rem_k) {
+                    check_old_entry(old_entry)?;
+                }
+            }
+            for &dirty_k in &dirty_fact_keys {
+                if let Some(old_entry) = prev.fact_keys_map.get(dirty_k.as_str()) {
+                    check_old_entry(old_entry)?;
+                }
+            }
+        }
+    }
+
+    // Apply SQLite diffs for non-fact tables ONLY if threads/events/directives changed.
+    let (next_threads, next_events, next_event_refs, next_directives, next_non_fact_ev) =
+        if non_fact_changed {
+            let (nt, ne, ner, nd, nnfe) =
+                build_non_fact_projection(ws_id, now, mem, &next_origins_arc, Some(prev));
+
+            // 1. hz_threads diff
+            {
+                let mut del_stmt = tx
+                    .prepare_cached("DELETE FROM hz_threads WHERE thread_id = ?1")
+                    .map_err(|e| StoreError::other(format!("prepare delete hz_threads: {e}")))?;
+                for old_id in prev.threads.keys() {
+                    if !nt.contains_key(old_id) {
+                        del_stmt
+                            .execute(params![old_id])
+                            .map_err(|e| StoreError::other(format!("delete hz_threads: {e}")))?;
+                    }
+                }
+                let mut up_stmt = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO hz_threads(thread_id, workspace_id, title, status, updated_at)
+                         VALUES (?1, ?2, ?3, 'active', ?4)",
+                    )
+                    .map_err(|e| StoreError::other(format!("prepare upsert hz_threads: {e}")))?;
+                for (id, row) in &nt {
+                    if prev.threads.get(id) != Some(row) {
+                        up_stmt
+                            .execute(params![
+                                row.thread_id,
+                                row.workspace_id,
+                                row.title,
+                                row.updated_at
+                            ])
+                            .map_err(|e| StoreError::other(format!("insert hz_threads: {e}")))?;
+                    }
+                }
+            }
+
+            // 2. hz_events diff
+            {
+                let mut del_stmt = tx
+                    .prepare_cached("DELETE FROM hz_events WHERE event_id = ?1")
+                    .map_err(|e| StoreError::other(format!("prepare delete hz_events: {e}")))?;
+                for old_id in prev.events.keys() {
+                    if !ne.contains_key(old_id) {
+                        del_stmt
+                            .execute(params![old_id])
+                            .map_err(|e| StoreError::other(format!("delete hz_events: {e}")))?;
+                    }
+                }
+                let mut up_stmt = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO hz_events(event_id, thread_id, event_date, summary)
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )
+                    .map_err(|e| StoreError::other(format!("prepare upsert hz_events: {e}")))?;
+                for (id, row) in &ne {
+                    if prev.events.get(id) != Some(row) {
+                        up_stmt
+                            .execute(params![
+                                row.event_id,
+                                row.thread_id,
+                                row.event_date,
+                                row.summary
+                            ])
+                            .map_err(|e| StoreError::other(format!("insert hz_events: {e}")))?;
+                    }
+                }
+            }
+
+            // 3. hz_directives diff
+            {
+                let mut del_stmt = tx
+                    .prepare_cached("DELETE FROM hz_directives WHERE directive_id = ?1")
+                    .map_err(|e| StoreError::other(format!("prepare delete hz_directives: {e}")))?;
+                for old_id in prev.directives.keys() {
+                    if !nd.contains_key(old_id) {
+                        del_stmt
+                            .execute(params![old_id])
+                            .map_err(|e| StoreError::other(format!("delete hz_directives: {e}")))?;
+                    }
+                }
+                let mut up_stmt = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO hz_directives(directive_id, workspace_id, thread_id, text, date, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .map_err(|e| StoreError::other(format!("prepare upsert hz_directives: {e}")))?;
+                for (id, row) in &nd {
+                    if prev.directives.get(id) != Some(row) {
+                        up_stmt
+                            .execute(params![
+                                row.directive_id,
+                                row.workspace_id,
+                                row.thread_id,
+                                row.text,
+                                row.date,
+                                row.updated_at
+                            ])
+                            .map_err(|e| StoreError::other(format!("insert hz_directives: {e}")))?;
+                    }
+                }
+            }
+
+            diff_evidence_counts_tx(tx, &prev.non_fact_evidence_counts, &nnfe)?;
+            (nt, ne, ner, nd, nnfe)
+        } else {
+            (
+                prev.threads.clone(),
+                prev.events.clone(),
+                prev.event_refs.clone(),
+                prev.directives.clone(),
+                prev.non_fact_evidence_counts.clone(),
+            )
+        };
+
+    // 4. O(Delta) per-key hz_facts & fact hz_evidence diff!
+    let next_fact_keys_map = if removed_fact_keys.is_empty() && dirty_fact_keys.is_empty() {
+        prev.fact_keys_map.clone()
+    } else {
+        let mut next_map = prev.fact_keys_map.clone();
+        let mut old_dirty_rows: HashMap<String, HzFactRow> = HashMap::new();
+        let mut new_dirty_rows: HashMap<String, HzFactRow> = HashMap::new();
+        let mut old_dirty_ev: HashMap<(&'static str, String, String), usize> = HashMap::new();
+        let mut new_dirty_ev: HashMap<(&'static str, String, String), usize> = HashMap::new();
+
+        for rem_k in &removed_fact_keys {
+            if let Some(old_entry) = next_map.remove(rem_k) {
+                for r in &old_entry.rows {
+                    old_dirty_rows.insert(r.fact_id.clone(), r.clone());
+                }
+                for (fid, refs) in &old_entry.refs_by_fact {
+                    for cid in refs {
+                        *old_dirty_ev
+                            .entry(("fact", fid.clone(), cid.clone()))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        for &dirty_k in &dirty_fact_keys {
+            let prev_entry_opt = next_map.get(dirty_k.as_str()).cloned();
+            if let Some(ref old_entry) = prev_entry_opt {
+                for r in &old_entry.rows {
+                    old_dirty_rows.insert(r.fact_id.clone(), r.clone());
+                }
+                for (fid, refs) in &old_entry.refs_by_fact {
+                    for cid in refs {
+                        *old_dirty_ev
+                            .entry(("fact", fid.clone(), cid.clone()))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            let raw_vals = mem.facts.get(dirty_k).map(|v| v.as_slice()).unwrap_or(&[]);
+            let new_entry = project_one_fact_key(
+                ws_id,
+                now,
+                dirty_k,
+                raw_vals,
+                &next_origins_arc,
+                prev_entry_opt.as_ref().map(|e| e.rows.as_slice()),
+            );
+            for r in &new_entry.rows {
+                new_dirty_rows.insert(r.fact_id.clone(), r.clone());
+            }
+            for (fid, refs) in &new_entry.refs_by_fact {
+                for cid in refs {
+                    *new_dirty_ev
+                        .entry(("fact", fid.clone(), cid.clone()))
+                        .or_insert(0) += 1;
+                }
+            }
+            next_map.insert(Arc::<str>::from(dirty_k.as_str()), Arc::new(new_entry));
+        }
+
+        {
+            let mut del_stmt = tx
+                .prepare_cached("DELETE FROM hz_facts WHERE fact_id = ?1")
+                .map_err(|e| StoreError::other(format!("prepare delete hz_facts: {e}")))?;
+            for old_id in old_dirty_rows.keys() {
+                if !new_dirty_rows.contains_key(old_id) {
+                    del_stmt
+                        .execute(params![old_id])
+                        .map_err(|e| StoreError::other(format!("delete hz_facts: {e}")))?;
+                }
+            }
+            let mut up_stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO hz_facts(fact_id, workspace_id, key, value, status, supersedes_fact_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(|e| StoreError::other(format!("prepare upsert hz_facts: {e}")))?;
+            for (id, row) in &new_dirty_rows {
+                if old_dirty_rows.get(id) != Some(row) {
+                    up_stmt
+                        .execute(params![
+                            row.fact_id,
+                            row.workspace_id,
+                            row.key,
+                            row.value,
+                            row.status,
+                            row.supersedes,
+                            row.updated_at
+                        ])
+                        .map_err(|e| StoreError::other(format!("insert hz_facts: {e}")))?;
+                }
+            }
+        }
+        diff_evidence_counts_tx(tx, &old_dirty_ev, &new_dirty_ev)?;
+        next_map
+    };
+
+    // 5. O(Delta) hz_records.consolidated diff!
+    let sp_shrunk = !prev.settled_source_processed_ids.iter().all(|id| {
+        state
+            .source_processed
+            .get(id)
+            .is_some_and(|p| !p.failed)
+    });
+
+    let (next_sp_arc, next_settled_arc) =
+        if !non_fact_changed && !fact_records_may_have_shrunk && !sp_shrunk {
+            let mut new_sp_ids: Vec<String> = Vec::new();
+            for (id, prog) in &state.source_processed {
+                if !prog.failed && !id.is_empty() && !prev.settled_source_processed_ids.contains(id)
+                {
+                    new_sp_ids.push(id.clone());
+                }
+            }
+            let next_sp = if new_sp_ids.is_empty() {
+                Arc::clone(&prev.settled_source_processed_ids)
+            } else {
+                let mut s = (*prev.settled_source_processed_ids).clone();
+                for id in &new_sp_ids {
+                    s.insert(id.clone());
+                }
+                Arc::new(s)
+            };
+
+            let mut newly_settled_set: HashSet<String> = HashSet::new();
+            for id in new_sp_ids {
+                if !prev.settled_ids.contains(&id) {
+                    newly_settled_set.insert(id);
+                }
+            }
+            for &dirty_k in &dirty_fact_keys {
+                if let Some(vals) = mem.facts.get(dirty_k) {
+                    for fv in vals {
+                        for rid in &fv.records {
+                            if !rid.is_empty() && !prev.settled_ids.contains(rid) {
+                                newly_settled_set.insert(rid.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let next_settled = if newly_settled_set.is_empty() {
+                Arc::clone(&prev.settled_ids)
+            } else {
+                let mut s = (*prev.settled_ids).clone();
+                for id in &newly_settled_set {
+                    s.insert(id.clone());
+                }
+                Arc::new(s)
+            };
+
+            if !newly_settled_set.is_empty() || !newly_appended_ids.is_empty() {
+                let mut mark_direct = tx
+                    .prepare_cached("UPDATE hz_records SET consolidated = 1 WHERE record_id = ?1")
+                    .map_err(|e| {
+                        StoreError::other(format!("prepare mark hz_records direct: {e}"))
+                    })?;
+                let mut mark_chunk = tx
+                    .prepare_cached(
+                        "UPDATE hz_records SET consolidated = 1 WHERE record_id IN (SELECT record_id FROM hz_chunks WHERE chunk_id = ?1)",
+                    )
+                    .map_err(|e| {
+                        StoreError::other(format!("prepare mark hz_records chunk: {e}"))
+                    })?;
+                for id in &newly_settled_set {
+                    mark_direct.execute(params![id]).map_err(|e| {
+                        StoreError::other(format!("mark hz_records consolidated direct: {e}"))
+                    })?;
+                    mark_chunk.execute(params![id]).map_err(|e| {
+                        StoreError::other(format!("mark hz_records consolidated chunks: {e}"))
+                    })?;
+                }
+                for id in newly_appended_ids {
+                    if !newly_settled_set.contains(id) && next_settled.contains(id) {
+                        mark_direct.execute(params![id]).map_err(|e| {
+                            StoreError::other(format!("mark hz_records consolidated direct: {e}"))
+                        })?;
+                        mark_chunk.execute(params![id]).map_err(|e| {
+                            StoreError::other(format!("mark hz_records consolidated chunks: {e}"))
+                        })?;
+                    }
+                }
+            }
+            (next_sp, next_settled)
+        } else {
+            let fact_keys = ordered_fact_keys(mem);
+            let next_sp: HashSet<String> = state
+                .source_processed
+                .iter()
+                .filter(|(id, p)| !p.failed && !id.is_empty())
+                .map(|(id, _)| id.clone())
+                .collect();
+            let next_settled: HashSet<String> = collect_settled_record_id_slice(state, &fact_keys)
+                .into_iter()
+                .collect();
+            let has_removed_settled = prev
+                .settled_ids
+                .iter()
+                .any(|id| !next_settled.contains(id));
+            if has_removed_settled {
+                tx.prepare_cached("UPDATE hz_records SET consolidated = 0 WHERE workspace_id = ?1")
+                    .map_err(|e| {
+                        StoreError::other(format!("reset hz_records consolidated flags: {e}"))
+                    })?
+                    .execute(params![ws_id])
+                    .map_err(|e| {
+                        StoreError::other(format!("reset hz_records consolidated flags: {e}"))
+                    })?;
+                let all_settled: Vec<&String> = next_settled.iter().collect();
+                for batch in all_settled.chunks(400) {
+                    let ph = sql_placeholders(batch.len(), 1);
+                    let q_direct = format!(
+                        "UPDATE hz_records SET consolidated = 1 WHERE record_id IN ({ph})"
+                    );
+                    tx.execute(&q_direct, params_from_iter(batch.iter()))
+                        .map_err(|e| {
+                            StoreError::other(format!("mark hz_records consolidated direct: {e}"))
+                        })?;
+                    let q_chunks = format!(
+                        "UPDATE hz_records SET consolidated = 1 WHERE record_id IN (SELECT record_id FROM hz_chunks WHERE chunk_id IN ({ph}))"
+                    );
+                    tx.execute(&q_chunks, params_from_iter(batch.iter()))
+                        .map_err(|e| {
+                            StoreError::other(format!("mark hz_records consolidated chunks: {e}"))
+                        })?;
+                }
+            } else {
+                let mut mark_direct = tx
+                    .prepare_cached("UPDATE hz_records SET consolidated = 1 WHERE record_id = ?1")
+                    .map_err(|e| {
+                        StoreError::other(format!("prepare mark hz_records direct: {e}"))
+                    })?;
+                let mut mark_chunk = tx
+                    .prepare_cached(
+                        "UPDATE hz_records SET consolidated = 1 WHERE record_id IN (SELECT record_id FROM hz_chunks WHERE chunk_id = ?1)",
+                    )
+                    .map_err(|e| {
+                        StoreError::other(format!("prepare mark hz_records chunk: {e}"))
+                    })?;
+                for id in &next_settled {
+                    if !prev.settled_ids.contains(id) || newly_appended_ids.contains(id) {
+                        mark_direct.execute(params![id]).map_err(|e| {
+                            StoreError::other(format!("mark hz_records consolidated direct: {e}"))
+                        })?;
+                        mark_chunk.execute(params![id]).map_err(|e| {
+                            StoreError::other(format!("mark hz_records consolidated chunks: {e}"))
+                        })?;
+                    }
+                }
+            }
+            (Arc::new(next_sp), Arc::new(next_settled))
+        };
+
+    Ok(Some(Arc::new(CachedWorkspaceHzProjection {
+        last_timeline_token: next_token.to_string(),
+        last_raw_rev: cur_raw_rev,
+        last_max_seq: cur_max_seq,
+        raw_threads: mem.threads.clone(),
+        raw_events: mem.events.clone(),
+        raw_directives: mem.directives.clone(),
+        threads: next_threads,
+        events: next_events,
+        event_refs: next_event_refs,
+        non_fact_evidence_counts: next_non_fact_ev,
+        fact_keys_map: next_fact_keys_map,
+        directives: next_directives,
+        settled_source_processed_ids: next_sp_arc,
+        settled_ids: next_settled_arc,
+        origin_time_by_ref: next_origins_arc,
+        known_missing_refs: next_missing_arc,
+    })))
+}
+
+#[cfg(test)]
 pub(crate) fn project_timeline_to_hz_in_tx(
     tx: &Transaction<'_>,
     scope: &Scope,
     state: &TimelineState,
 ) -> StoreResult<()> {
-    crate::schema::ensure_hz_views_schema_tx(tx)?;
+    let _ = project_timeline_to_hz_in_tx_with_slot(tx, None, scope, "", "", state)?;
+    Ok(())
+}
+
+pub(crate) fn project_timeline_to_hz_in_tx_with_slot(
+    tx: &Transaction<'_>,
+    slot_opt: Option<&crate::schema::DbSlot>,
+    scope: &Scope,
+    prev_token: &str,
+    next_token: &str,
+    state: &TimelineState,
+) -> StoreResult<Option<PendingHzProjectionCommit>> {
+    crate::schema::ensure_hz_views_schema_cached_tx(tx, slot_opt)?;
     let ws_id = hz_workspace_id_for_scope(scope);
     let now = now_rfc3339_nano();
+    let (cur_raw_rev, cur_max_seq) = read_tx_raw_rev_and_seq(tx);
 
+    let prev_cached = if !prev_token.is_empty() {
+        slot_opt.and_then(|slot| {
+            slot.hz_projection_cache()
+                .lock()
+                .by_workspace
+                .get(&ws_id)
+                .filter(|c| c.last_timeline_token == prev_token)
+                .cloned()
+        })
+    } else {
+        None
+    };
+
+    if let Some(prev) = prev_cached {
+        if let Some(newly_appended_ids) =
+            inspect_delta_records_since_tx(tx, prev.last_raw_rev, prev.last_max_seq, cur_raw_rev)
+        {
+            if let Some(next_proj) = try_apply_per_key_incremental_hz_tx(
+                tx,
+                &ws_id,
+                &now,
+                next_token,
+                cur_raw_rev,
+                cur_max_seq,
+                state,
+                &prev,
+                &newly_appended_ids,
+            )? {
+                return Ok(slot_opt.map(|_| PendingHzProjectionCommit {
+                    ws_id,
+                    state: next_proj,
+                }));
+            }
+        }
+    }
+
+    // Cold cache or after record deletions/replacements: execute full projection & seed cache.
     validate_bindings(tx, &ws_id, &state.memory)?;
     clear_workspace_hz_timeline_tx(tx, &ws_id)?;
 
@@ -1605,7 +2798,26 @@ pub(crate) fn project_timeline_to_hz_in_tx(
         &mut evidence_rows,
     )?;
     batch_insert_hz_evidence_tx(tx, &evidence_rows)?;
-    sync_hz_records_consolidated_flags_tx(tx, &ws_id, state, &fact_keys)
+    sync_hz_records_consolidated_flags_tx(tx, &ws_id, state, &fact_keys)?;
+
+    if slot_opt.is_some() && !next_token.is_empty() {
+        let next_proj = seed_full_cached_hz_projection(
+            &ws_id,
+            &now,
+            next_token,
+            cur_raw_rev,
+            cur_max_seq,
+            state,
+            &fact_keys,
+            &cited_refs,
+            origin_time_by_ref,
+        );
+        return Ok(Some(PendingHzProjectionCommit {
+            ws_id,
+            state: next_proj,
+        }));
+    }
+    Ok(None)
 }
 
 pub(crate) fn backfill_hz_directives_from_timelines_tx(tx: &Transaction<'_>) -> StoreResult<()> {
@@ -1781,11 +2993,11 @@ impl Overlay {
         scope.source_ids.clear();
         let sk = scope_key(scope);
         let conn = self.read_conn()?;
-        let res = conn.query_row(
-            "SELECT token, payload FROM timelines WHERE scope=?1",
-            params![sk],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        );
+        let res = conn
+            .prepare_cached("SELECT token, payload FROM timelines WHERE scope=?1")?
+            .query_row(params![sk], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            });
         match res {
             Ok((token, raw)) => {
                 if token != make_reference("timelines", &raw).hash {
@@ -1799,27 +3011,106 @@ impl Overlay {
         }
     }
 
-    pub fn load_timelines(&self, mut scope: Scope) -> StoreResult<(TimelineState, String)> {
+    pub fn load_timelines_arc(
+        &self,
+        mut scope: Scope,
+    ) -> StoreResult<(Arc<TimelineState>, String)> {
         scope.source_ids.clear();
-        let Some((raw, token)) = self.timelines_payload(scope.clone())? else {
-            return Ok((empty_timeline_state(), String::new()));
+        let sk = scope_key(scope.clone());
+        if let Some(fast_res) = self.db.try_fast_cached_timeline(&sk, self.readonly)? {
+            return match fast_res {
+                Some(hit) => Ok(hit),
+                None => Ok((Arc::new(empty_timeline_state()), String::new())),
+            };
+        }
+        let lookup = {
+            let conn = self.read_conn()?;
+            let mut stmt = match conn.prepare_cached("SELECT token, payload FROM timelines WHERE scope=?1") {
+                Ok(s) => s,
+                Err(e) if self.readonly && e.to_string().contains("no such table") => {
+                    return Ok((Arc::new(empty_timeline_state()), String::new()))
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match stmt.query_row(params![sk.as_str()], |r| {
+                let tok_ref = r.get_ref(0)?.as_str()?;
+                let raw_bytes = match r.get_ref(1)? {
+                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => b,
+                    other => {
+                        return Err(rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            other.data_type(),
+                            Box::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "timelines payload must be text or blob",
+                            )),
+                        ))
+                    }
+                };
+                if let Some(cached) = self.db.get_cached_timeline_if_exact(&sk, tok_ref, raw_bytes)
+                {
+                    return Ok((Some((cached, tok_ref.to_string())), None));
+                }
+                let raw_str = std::str::from_utf8(raw_bytes).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                Ok((None, Some((tok_ref.to_string(), raw_str.to_string()))))
+            }) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) if self.readonly && e.to_string().contains("no such table") => None,
+                Err(e) => return Err(e.into()),
+            }
         };
+        let Some((hit_opt, miss_opt)) = lookup else {
+            return Ok((Arc::new(empty_timeline_state()), String::new()));
+        };
+        if let Some(hit) = hit_opt {
+            return Ok(hit);
+        }
+        let (token, raw) = miss_opt.expect("miss tuple present");
+        if token != make_reference("timelines", &raw).hash {
+            return Err(StoreError::other("timelines payload digest changed"));
+        }
         let mut state: TimelineState = crate::types::decode_json_lenient(&raw)?;
         self.adopt_projection_ids(&scope, &token, &mut state.memory)?;
         state.normalize()?;
-        Ok((state, token))
+        let arc_state = Arc::new(state);
+        self.db.put_cached_timeline(
+            sk,
+            token.clone(),
+            raw.into_bytes().into_boxed_slice(),
+            Arc::clone(&arc_state),
+        );
+        Ok((arc_state, token))
+    }
+
+    pub fn load_timelines(&self, scope: Scope) -> StoreResult<(TimelineState, String)> {
+        let (arc_state, token) = self.load_timelines_arc(scope)?;
+        if token.is_empty() {
+            return Ok((empty_timeline_state(), String::new()));
+        }
+        let owned = Arc::try_unwrap(arc_state).unwrap_or_else(|a| (*a).clone());
+        Ok((owned, token))
     }
 
     pub fn load_timeline_token(&self, mut scope: Scope) -> StoreResult<String> {
         scope.source_ids.clear();
         let sk = scope_key(scope);
         let conn = self.read_conn()?;
-        let res: Result<String, rusqlite::Error> = conn.query_row(
-            "SELECT token FROM timelines WHERE scope=?1",
-            params![sk],
-            |r| r.get(0),
-        );
-        match res {
+        let stmt_res = conn.prepare_cached("SELECT token FROM timelines WHERE scope=?1");
+        let mut stmt = match stmt_res {
+            Ok(s) => s,
+            Err(e) if self.readonly && e.to_string().contains("no such table") => {
+                return Ok(String::new())
+            }
+            Err(e) => return Err(e.into()),
+        };
+        match stmt.query_row(params![sk], |r| r.get(0)) {
             Ok(tok) => Ok(tok),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(String::new()),
             Err(e) if self.readonly && e.to_string().contains("no such table") => {
@@ -1829,9 +3120,68 @@ impl Overlay {
         }
     }
 
-    pub fn load_progress(&self, scope: Scope) -> StoreResult<(i64, usize)> {
-        let Some((raw, _)) = self.timelines_payload(scope)? else {
-            return Ok((0, 0));
+    pub fn load_progress(&self, mut scope: Scope) -> StoreResult<(i64, usize)> {
+        scope.source_ids.clear();
+        let sk = scope_key(scope.clone());
+        if let Some(fast_res) = self.db.try_fast_cached_timeline(&sk, self.readonly)? {
+            return match fast_res {
+                Some((st, _)) => Ok((st.watermark, st.pending.len())),
+                None => Ok((0, 0)),
+            };
+        }
+        let raw = {
+            let conn = self.read_conn()?;
+            let mut stmt = match conn.prepare_cached("SELECT token, payload FROM timelines WHERE scope=?1") {
+                Ok(s) => s,
+                Err(e) if self.readonly && e.to_string().contains("no such table") => {
+                    return Ok((0, 0))
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let lookup = match stmt.query_row(params![sk.as_str()], |r| {
+                let tok_ref = r.get_ref(0)?.as_str()?;
+                let raw_bytes = match r.get_ref(1)? {
+                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => b,
+                    other => {
+                        return Err(rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            other.data_type(),
+                            Box::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "timelines payload must be text or blob",
+                            )),
+                        ))
+                    }
+                };
+                if let Some(cached) = self.db.get_cached_timeline_if_exact(&sk, tok_ref, raw_bytes)
+                {
+                    return Ok((Some((cached.watermark, cached.pending.len())), None));
+                }
+                let raw_str = std::str::from_utf8(raw_bytes).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                Ok((None, Some((tok_ref.to_string(), raw_str.to_string()))))
+            }) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) if self.readonly && e.to_string().contains("no such table") => None,
+                Err(e) => return Err(e.into()),
+            };
+            let Some((hit_opt, miss_opt)) = lookup else {
+                return Ok((0, 0));
+            };
+            if let Some(progress) = hit_opt {
+                return Ok(progress);
+            }
+            let (tok, raw_str) = miss_opt.expect("miss tuple present");
+            if tok != make_reference("timelines", &raw_str).hash {
+                return Err(StoreError::other("timelines payload digest changed"));
+            }
+            raw_str
         };
         #[derive(serde::Deserialize)]
         struct EmptyPendingObj {}
@@ -1854,40 +3204,99 @@ impl Overlay {
         Ok((head.watermark, head.pending.len()))
     }
 
-    pub fn save_timelines(
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn stage_and_write_timelines_in_tx(
         &self,
+        tx: &Transaction<'_>,
         mut scope: Scope,
         previous: &str,
         mut state: TimelineState,
-    ) -> StoreResult<String> {
-        if self.readonly {
-            return Err(StoreError::ReadOnly("overlay is readonly".to_string()));
-        }
+        conflict_err: impl FnOnce() -> StoreError,
+    ) -> StoreResult<(
+        String,
+        String,
+        Box<[u8]>,
+        Arc<TimelineState>,
+        Option<PendingHzProjectionCommit>,
+    )> {
+        self.db.sync_external_data_version(tx);
         scope.source_ids.clear();
         let raw = marshal_timeline(scope.clone(), previous, &mut state)?;
         let token = make_reference("timelines", &raw).hash;
         let sk = scope_key(scope.clone());
-        let mut conn = self.db.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = if previous.is_empty() {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR IGNORE INTO timelines(scope,token,payload) VALUES(?1,?2,?3)",
-                params![sk, token, raw],
             )?
+            .execute(params![sk, token, raw])?
         } else {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE timelines SET token=?1,payload=?2 WHERE scope=?3 AND token=?4",
-                params![token, raw, sk, previous],
             )?
+            .execute(params![token, raw, sk, previous])?
         };
         if n != 1 {
-            return Err(StoreError::other(
-                "timelines state changed concurrently; rerun the consolidation job",
-            ));
+            return Err(conflict_err());
         }
-        project_timeline_to_hz_in_tx(&tx, &scope, &state)?;
+        let pending_hz = project_timeline_to_hz_in_tx_with_slot(
+            tx,
+            Some(&self.db),
+            &scope,
+            previous,
+            &token,
+            &state,
+        )?;
+        Ok((
+            sk,
+            token,
+            raw.into_bytes().into_boxed_slice(),
+            Arc::new(state),
+            pending_hz,
+        ))
+    }
+
+    pub(crate) fn finalize_committed_timeline_caches(
+        &self,
+        sk: String,
+        token: &str,
+        raw: Box<[u8]>,
+        arc_state: Arc<TimelineState>,
+        pending_hz: Option<PendingHzProjectionCommit>,
+    ) {
+        self.db
+            .put_cached_timeline(sk, token.to_string(), raw, arc_state);
+        if let Some(p) = pending_hz {
+            self.db
+                .hz_projection_cache()
+                .lock()
+                .by_workspace
+                .insert(p.ws_id, p.state);
+        }
+    }
+
+    pub fn save_timelines(
+        &self,
+        scope: Scope,
+        previous: &str,
+        state: TimelineState,
+    ) -> StoreResult<String> {
+        if self.readonly {
+            return Err(StoreError::ReadOnly("overlay is readonly".to_string()));
+        }
+        let mut conn = self.db.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (sk, token, raw_bytes, arc_state, pending_hz) =
+            self.stage_and_write_timelines_in_tx(&tx, scope, previous, state, || {
+                StoreError::other(
+                    "timelines state changed concurrently; rerun the consolidation job",
+                )
+            })?;
         tx.commit()?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        self.db.ack_internal_conn_changes(&conn);
+        self.finalize_committed_timeline_caches(sk, &token, raw_bytes, arc_state, pending_hz);
+        if self.db.should_passive_checkpoint_on_save() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
         Ok(token)
     }
 
@@ -1896,7 +3305,7 @@ impl Overlay {
         store: Option<&Store>,
         mut scope: Scope,
         previous: &str,
-        mut state: TimelineState,
+        state: TimelineState,
         backfills: &[LinkBackfillRecord],
     ) -> StoreResult<String> {
         if self.readonly {
@@ -1909,37 +3318,35 @@ impl Overlay {
             return self.save_timelines(scope, previous, state);
         }
         scope.source_ids.clear();
-        let raw = marshal_timeline(scope.clone(), previous, &mut state)?;
-        let token = make_reference("timelines", &raw).hash;
 
         if let Some((wdb, _)) = st.aux_db(true)? {
             if Arc::ptr_eq(&wdb, &self.db) {
                 st.ensure_extractions_ready_conn(&wdb)?;
                 let mut conn = self.db.lock_conn()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let sk = scope_key(scope.clone());
-                let n = if previous.is_empty() {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO timelines(scope,token,payload) VALUES(?1,?2,?3)",
-                        params![sk, token, raw],
-                    )?
-                } else {
-                    tx.execute(
-                        "UPDATE timelines SET token=?1,payload=?2 WHERE scope=?3 AND token=?4",
-                        params![token, raw, sk, previous],
-                    )?
-                };
-                if n != 1 {
-                    return Err(StoreError::other(
-                        "timelines state changed concurrently; rerun the consolidation job",
-                    ));
-                }
-                project_timeline_to_hz_in_tx(&tx, &scope, &state)?;
+                let (sk, token, raw_bytes, arc_state, pending_hz) = self
+                    .stage_and_write_timelines_in_tx(
+                        &tx,
+                        scope.clone(),
+                        previous,
+                        state,
+                        || {
+                            StoreError::other(
+                                "timelines state changed concurrently; rerun the consolidation job",
+                            )
+                        },
+                    )?;
                 for bf in backfills {
                     enqueue_link_backfill_conn(&tx, scope.clone(), bf)?;
                 }
                 tx.commit()?;
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                self.db.ack_internal_conn_changes(&conn);
+                self.finalize_committed_timeline_caches(
+                    sk, &token, raw_bytes, arc_state, pending_hz,
+                );
+                if self.db.should_passive_checkpoint_on_save() {
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                }
                 return Ok(token);
             }
         }
@@ -1953,7 +3360,7 @@ impl Overlay {
         store: Option<&Store>,
         mut scope: Scope,
         previous: &str,
-        mut state: TimelineState,
+        state: TimelineState,
         save_timeline: bool,
         verified_keys: &[String],
     ) -> StoreResult<String> {
@@ -1966,45 +3373,35 @@ impl Overlay {
             if !self.readonly && !st.read_only() && !verified_keys.is_empty() {
                 if let Some((wdb, _)) = st.aux_db(true)? {
                     if Arc::ptr_eq(&wdb, &self.db) {
-                        let (raw, token) = if save_timeline {
-                            let r = marshal_timeline(scope.clone(), previous, &mut state)?;
-                            let t = make_reference("timelines", &r).hash;
-                            (r, t)
-                        } else {
-                            (String::new(), previous.to_string())
-                        };
                         st.ensure_extractions_ready_conn(&wdb)?;
                         let mut conn = self.db.lock_conn()?;
                         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                         let sk = scope_key(scope.clone());
-                        if save_timeline {
-                            let n = if previous.is_empty() {
-                                tx.execute(
-                                    "INSERT OR IGNORE INTO timelines(scope,token,payload) VALUES(?1,?2,?3)",
-                                    params![sk, token, raw],
-                                )?
-                            } else {
-                                tx.execute(
-                                    "UPDATE timelines SET token=?1,payload=?2 WHERE scope=?3 AND token=?4",
-                                    params![token, raw, sk, previous],
-                                )?
-                            };
-                            if n != 1 {
-                                return Err(StoreError::BackfillConcurrentConflict);
+                        let mut committed_cache = None;
+                        let token = if save_timeline {
+                            let (c_sk, tok, raw_bytes, arc_state, pending_hz) = self
+                                .stage_and_write_timelines_in_tx(
+                                    &tx,
+                                    scope.clone(),
+                                    previous,
+                                    state,
+                                    || StoreError::BackfillConcurrentConflict,
+                                )?;
+                            committed_cache =
+                                Some((c_sk, tok.clone(), raw_bytes, arc_state, pending_hz));
+                            tok
+                        } else {
+                            if !previous.is_empty() {
+                                let cur_tok: Option<String> = tx
+                                    .prepare_cached("SELECT token FROM timelines WHERE scope=?1")?
+                                    .query_row(params![sk], |r| r.get(0))
+                                    .optional()?;
+                                if cur_tok.as_deref() != Some(previous) {
+                                    return Err(StoreError::BackfillConcurrentConflict);
+                                }
                             }
-                            project_timeline_to_hz_in_tx(&tx, &scope, &state)?;
-                        } else if !previous.is_empty() {
-                            let cur_tok: Option<String> = tx
-                                .query_row(
-                                    "SELECT token FROM timelines WHERE scope=?1",
-                                    params![sk],
-                                    |r| r.get(0),
-                                )
-                                .optional()?;
-                            if cur_tok.as_deref() != Some(previous) {
-                                return Err(StoreError::BackfillConcurrentConflict);
-                            }
-                        }
+                            previous.to_string()
+                        };
                         let updated = mark_link_backfills_verified_for_scope_conn(
                             &tx,
                             scope,
@@ -2014,7 +3411,21 @@ impl Overlay {
                             return Err(StoreError::BackfillConcurrentConflict);
                         }
                         tx.commit()?;
-                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                        self.db.ack_internal_conn_changes(&conn);
+                        if let Some((c_sk, c_tok, raw_bytes, arc_state, pending_hz)) =
+                            committed_cache
+                        {
+                            self.finalize_committed_timeline_caches(
+                                c_sk,
+                                &c_tok,
+                                raw_bytes,
+                                arc_state,
+                                pending_hz,
+                            );
+                        }
+                        if self.db.should_passive_checkpoint_on_save() {
+                            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                        }
                         return Ok(token);
                     }
                 }
@@ -3317,6 +4728,53 @@ impl Store {
         if self.readonly {
             return Ok(());
         }
+        // Fast read-only precheck via reader pool: skip writer mutex & IMMEDIATE tx when 0 orphan ops exist.
+        let needs_write = self.with_aux_read(|conn| {
+            let has_running = match conn
+                .prepare_cached("SELECT op_id FROM operations WHERE state = ?1")
+            {
+                Ok(mut stmt) => {
+                    let mut rows = stmt.query(params![OP_STATE_RUNNING])?;
+                    let mut found = false;
+                    while let Some(row) = rows.next()? {
+                        let id: String = row.get(0)?;
+                        if !active_op_ids.get(&id).copied().unwrap_or(false) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                }
+                Err(e) if e.to_string().contains("no such table") => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
+            if has_running {
+                return Ok(true);
+            }
+            let has_prepared = match conn
+                .prepare_cached("SELECT DISTINCT op_id FROM ops_steps WHERE state = ?1")
+            {
+                Ok(mut stmt) => {
+                    let mut rows = stmt.query(params![STEP_STATE_PREPARED])?;
+                    let mut found = false;
+                    while let Some(row) = rows.next()? {
+                        let id: String = row.get(0)?;
+                        if !active_op_ids.get(&id).copied().unwrap_or(false) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                }
+                Err(e) if e.to_string().contains("no such table") => false,
+                Err(e) => return Err(e.into()),
+            };
+            Ok(has_prepared)
+        })?;
+        if !needs_write.unwrap_or(false) {
+            return Ok(());
+        }
+
         let Some((wdb, _)) = self.aux_db(false)? else {
             return Ok(());
         };
@@ -3333,7 +4791,7 @@ impl Store {
         let mut running = Vec::new();
         let mut seen = HashSet::new();
         {
-            let mut stmt = tx.prepare("SELECT op_id FROM operations WHERE state = ?1")?;
+            let mut stmt = tx.prepare_cached("SELECT op_id FROM operations WHERE state = ?1")?;
             let mut rows = stmt.query(params![OP_STATE_RUNNING])?;
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
@@ -3343,7 +4801,8 @@ impl Store {
             }
         }
         {
-            let mut stmt = tx.prepare("SELECT DISTINCT op_id FROM ops_steps WHERE state = ?1")?;
+            let mut stmt =
+                tx.prepare_cached("SELECT DISTINCT op_id FROM ops_steps WHERE state = ?1")?;
             let mut rows = stmt.query(params![STEP_STATE_PREPARED])?;
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
@@ -3384,6 +4843,488 @@ impl Store {
         recover_one_op_tx(&tx, op_id, &now)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Read-only pooled check for an existing operation by `op_id`, validating `target_kind` and
+    /// `request_digest` without acquiring the writer mutex.
+    pub fn check_operation_replay(
+        &self,
+        op_id: &str,
+        target_kind: &str,
+        request_digest: &str,
+    ) -> StoreResult<Option<OperationStatus>> {
+        if op_id.trim().is_empty() {
+            return Ok(None);
+        }
+        if let Some(res) = self.with_aux_read(|conn| match load_operation_conn(conn, op_id) {
+            Ok(existing) => Ok(Some(existing)),
+            Err(StoreError::OpNotFound) => Ok(None),
+            Err(e) => Err(e),
+        })? {
+            if let Some(existing) = res {
+                let raw_existing = existing.raw_request_digest();
+                if existing.target_kind != target_kind
+                    || !match_request_digest(raw_existing, request_digest)
+                {
+                    return Err(StoreError::OpDigestMismatch);
+                }
+                return Ok(Some(existing));
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_or_replay_instant_operation_in_tx<B>(
+        &self,
+        tx: &Transaction<'_>,
+        mut op: OperationStatus,
+        split_receipt: Option<WriteReceipt>,
+        enforce_target_lock: bool,
+        result_version: &str,
+        settled_watermarks: Option<&BTreeMap<String, String>>,
+        build_result: B,
+    ) -> StoreResult<(OperationStatus, bool)>
+    where
+        B: FnOnce(&OperationStatus) -> StoreResult<String>,
+    {
+        match load_operation_conn(tx, &op.op_id) {
+            Ok(existing) => {
+                let raw_existing = existing.raw_request_digest();
+                if existing.target_kind != op.target_kind
+                    || !match_request_digest(raw_existing, &op.request_digest)
+                {
+                    return Err(StoreError::OpDigestMismatch);
+                }
+                return Ok((existing, false));
+            }
+            Err(StoreError::OpNotFound) => {}
+            Err(e) => return Err(e),
+        }
+
+        let found_receipt = match crate::sources_records::lookup_write_receipt_row(tx, &op.op_id)? {
+            Some(r) => Some(r),
+            None => split_receipt,
+        };
+        if let Some(rec) = found_receipt {
+            if rec.action == TARGET_LITE_ADD
+                && op.target_kind == TARGET_LITE_ADD
+                && match_request_digest(&rec.request_digest, &op.request_digest)
+            {
+                if op.write_receipt_id.is_empty() {
+                    op.write_receipt_id = rec.receipt_id;
+                }
+            } else {
+                return Err(StoreError::OpDigestMismatch);
+            }
+        }
+
+        if enforce_target_lock && !op.target_id.is_empty() {
+            let running_op_id: Option<String> = tx
+                .prepare_cached(
+                    "SELECT op_id FROM operations WHERE target_kind = ?1 AND target_id = ?2 AND state = ?3 LIMIT 1",
+                )?
+                .query_row(
+                    params![op.target_kind, op.target_id, OP_STATE_RUNNING],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(running) = running_op_id {
+                if !running.is_empty() && running != op.op_id {
+                    return Err(StoreError::TargetOperationInProgress);
+                }
+            }
+        }
+
+        let now = now_rfc3339_nano();
+        if op.created_at.is_empty() {
+            op.created_at = now.clone();
+        }
+        op.updated_at = now;
+        op.state = OP_STATE_SUCCEEDED.to_string();
+        if !result_version.is_empty() {
+            op.result_version = result_version.to_string();
+        }
+        op.error.clear();
+        if let Some(wm) = settled_watermarks {
+            op.settled_watermarks = wm.clone();
+        }
+        let wm_json = if op.settled_watermarks.is_empty() {
+            "{}".to_string()
+        } else {
+            serde_json::to_string(&op.settled_watermarks)?
+        };
+        let stored_digest = op.request_digest.clone();
+        op.raw_request_digest = stored_digest.clone();
+        op.request_digest = public_request_digest(&stored_digest).to_string();
+
+        let result_str = build_result(&op)?;
+        if result_str.trim().is_empty() {
+            return Err(StoreError::other(
+                "complete operation produced empty resultJSON",
+            ));
+        }
+
+        let ins = tx
+            .prepare_cached(
+                "INSERT INTO operations(op_id, target_kind, target_id, request_digest, state, result_version, result_json, settled_watermarks_json, write_receipt_id, error, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11)",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    op.op_id,
+                    op.target_kind,
+                    op.target_id,
+                    stored_digest,
+                    OP_STATE_SUCCEEDED,
+                    op.result_version,
+                    result_str,
+                    wm_json,
+                    op.write_receipt_id,
+                    op.created_at,
+                    op.updated_at,
+                ])
+            });
+        if let Err(e) = ins {
+            if e.to_string().contains("no such column") {
+                tx.execute(
+                    "INSERT INTO operations(op_id, target_kind, target_id, request_digest, state, result_version, result_json, settled_watermarks_json, error, created_at, updated_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10)",
+                    params![
+                        op.op_id,
+                        op.target_kind,
+                        op.target_id,
+                        stored_digest,
+                        OP_STATE_SUCCEEDED,
+                        op.result_version,
+                        result_str,
+                        wm_json,
+                        op.created_at,
+                        op.updated_at,
+                    ],
+                )?;
+            } else {
+                return Err(e.into());
+            }
+        }
+        op.result_json = result_str;
+        Ok((op, true))
+    }
+
+    /// Atomically checks for operation replay or inserts an already-completed (`OP_STATE_SUCCEEDED`)
+    /// operation in a single SQLite `IMMEDIATE` transaction (1 WAL commit instead of 2).
+    pub fn create_or_complete_operation_instant<B>(
+        &self,
+        op: OperationStatus,
+        enforce_target_lock: bool,
+        result_version: &str,
+        settled_watermarks: Option<&BTreeMap<String, String>>,
+        build_result: B,
+    ) -> StoreResult<(OperationStatus, bool)>
+    where
+        B: FnOnce(&OperationStatus) -> StoreResult<String>,
+    {
+        if self.readonly {
+            if let Some(existing) =
+                self.check_operation_replay(&op.op_id, &op.target_kind, &op.request_digest)?
+            {
+                return Ok((existing, false));
+            }
+            return Err(StoreError::ReadOnly("store is readonly".to_string()));
+        }
+        let wdb = self.require_aux_write(true)?;
+        let split_receipt = if !self.unified {
+            self.lookup_write_receipt(&op.op_id)?
+        } else {
+            None
+        };
+        let mut conn = wdb.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (out, created) = self.insert_or_replay_instant_operation_in_tx(
+            &tx,
+            op,
+            split_receipt,
+            enforce_target_lock,
+            result_version,
+            settled_watermarks,
+            build_result,
+        )?;
+        if created {
+            tx.commit()?;
+        }
+        Ok((out, created))
+    }
+
+    /// Group-commits a batch of already-computed zero-step operations in a single SQLite `IMMEDIATE`
+    /// transaction (1 WAL fsync for the entire batch). Per-item validation errors (`OpDigestMismatch`,
+    /// `TargetOperationInProgress`, etc.) are isolated to that item's `StoreResult` without aborting
+    /// valid sibling items in the batch.
+    pub fn complete_operations_batch(
+        &self,
+        reqs: Vec<InstantOperationRequest>,
+    ) -> StoreResult<Vec<StoreResult<(OperationStatus, bool)>>> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.readonly {
+            let mut results = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                let res = match self.check_operation_replay(
+                    &req.op.op_id,
+                    &req.op.target_kind,
+                    &req.op.request_digest,
+                ) {
+                    Ok(Some(existing)) => Ok((existing, false)),
+                    Ok(None) => Err(StoreError::ReadOnly("store is readonly".to_string())),
+                    Err(e) => Err(e),
+                };
+                results.push(res);
+            }
+            return Ok(results);
+        }
+        let wdb = self.require_aux_write(true)?;
+        let mut split_receipts = Vec::with_capacity(if self.unified { 0 } else { reqs.len() });
+        if !self.unified {
+            for r in &reqs {
+                split_receipts.push(self.lookup_write_receipt(&r.op.op_id)?);
+            }
+        }
+        let mut conn = wdb.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut results = Vec::with_capacity(reqs.len());
+        let mut any_created = false;
+        for (idx, req) in reqs.into_iter().enumerate() {
+            let split_rcpt = if self.unified {
+                None
+            } else {
+                split_receipts[idx].take()
+            };
+            let res = self.insert_or_replay_instant_operation_in_tx(
+                &tx,
+                req.op,
+                split_rcpt,
+                req.enforce_target_lock,
+                &req.result_version,
+                req.settled_watermarks.as_ref(),
+                req.build_result,
+            );
+            if matches!(res, Ok((_, true))) {
+                any_created = true;
+            }
+            results.push(res);
+        }
+        if any_created {
+            tx.commit()?;
+        }
+        Ok(results)
+    }
+
+    /// Commits a model-free maintenance / consolidation plan atomically in **1 single SQLite WAL commit**
+    /// on unified `horizon.db` (automatically falling back to sequential commits on legacy split 3-DB):
+    /// 1. Checks operation replay / target lock (when `!already_running_op`)
+    /// 2. Applies optional `source_upserts` (`plan_request_source_consolidations`) via `put_in_tx`
+    /// 3. Saves `timeline_state` + incremental $O(\Delta)$ `hz_*` table diff
+    /// 4. Inserts or updates `operations` to `OP_STATE_SUCCEEDED`
+    ///
+    /// Returns `Ok((new_raw_revision, new_timeline_token, final_op_status, created_or_executed))`.
+    /// When `!already_running_op` and `op.op_id` replays an existing operation, returns `created_or_executed = false`
+    /// without mutating sources or timelines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_maintenance_atomic<B>(
+        &self,
+        overlay: &Overlay,
+        expected_raw_revision: Option<&str>,
+        source_upserts: Vec<Upsert>,
+        scope: Scope,
+        prev_timeline_token: &str,
+        timeline_state: TimelineState,
+        op: OperationStatus,
+        enforce_target_lock: bool,
+        already_running_op: bool,
+        result_version: &str,
+        settled_watermarks: Option<&BTreeMap<String, String>>,
+        build_result: B,
+    ) -> StoreResult<(String, String, OperationStatus, bool)>
+    where
+        B: FnOnce(&OperationStatus) -> StoreResult<String>,
+    {
+        if self.readonly || overlay.readonly {
+            return Err(StoreError::ReadOnly("store is readonly".to_string()));
+        }
+        if self.unified && Arc::ptr_eq(&self.db, &overlay.db) {
+            let mut conn = self.db.lock_conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            if !already_running_op {
+                match load_operation_conn(&tx, &op.op_id) {
+                    Ok(existing) => {
+                        let raw_existing = existing.raw_request_digest();
+                        if existing.target_kind != op.target_kind
+                            || !match_request_digest(raw_existing, &op.request_digest)
+                        {
+                            return Err(StoreError::OpDigestMismatch);
+                        }
+                        let (_, cur_hash) = crate::schema::resolve_revision(&tx, "")?;
+                        return Ok((
+                            cur_hash,
+                            prev_timeline_token.to_string(),
+                            existing,
+                            false,
+                        ));
+                    }
+                    Err(StoreError::OpNotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+
+            let corpus_guard = crate::query_index::StagedCorpusGuard::new(self);
+            let did_put = !source_upserts.is_empty();
+            let new_raw_rev = if did_put {
+                let put_req = PutRequest {
+                    expected_revision: expected_raw_revision.map(|s| s.to_string()),
+                    upsert: source_upserts,
+                    ..Default::default()
+                };
+                self.put_in_tx(&tx, &put_req)?
+            } else {
+                crate::schema::resolve_revision(&tx, "")?.1
+            };
+
+            let (sk, new_tl_tok, raw_bytes, arc_state, pending_hz) = overlay
+                .stage_and_write_timelines_in_tx(
+                    &tx,
+                    scope,
+                    prev_timeline_token,
+                    timeline_state,
+                    || {
+                        StoreError::other(
+                            "timelines state changed concurrently; rerun the consolidation job",
+                        )
+                    },
+                )?;
+
+            let final_op = if already_running_op {
+                let mut st = load_operation_conn(&tx, &op.op_id)?;
+                let now = now_rfc3339_nano();
+                st.state = OP_STATE_SUCCEEDED.to_string();
+                if !result_version.is_empty() {
+                    st.result_version = result_version.to_string();
+                }
+                st.error.clear();
+                st.updated_at = now.clone();
+                if let Some(wm) = settled_watermarks {
+                    st.settled_watermarks = wm.clone();
+                }
+                let result_str = build_result(&st)?;
+                if result_str.trim().is_empty() {
+                    return Err(StoreError::other(
+                        "complete operation produced empty resultJSON",
+                    ));
+                }
+                let rows_affected = if let Some(wm) = settled_watermarks {
+                    let wm_json = serde_json::to_string(wm)?;
+                    tx.prepare_cached(
+                        "UPDATE operations
+                         SET state = ?1, result_version = ?2, result_json = ?3, settled_watermarks_json = ?4, error = '', updated_at = ?5
+                         WHERE op_id = ?6",
+                    )?
+                    .execute(params![
+                        OP_STATE_SUCCEEDED,
+                        st.result_version,
+                        result_str,
+                        wm_json,
+                        now,
+                        op.op_id
+                    ])?
+                } else {
+                    tx.prepare_cached(
+                        "UPDATE operations
+                         SET state = ?1, result_version = ?2, result_json = ?3, error = '', updated_at = ?4
+                         WHERE op_id = ?5",
+                    )?
+                    .execute(params![
+                        OP_STATE_SUCCEEDED,
+                        st.result_version,
+                        result_str,
+                        now,
+                        op.op_id
+                    ])?
+                };
+                if rows_affected != 1 {
+                    return Err(StoreError::OpNotFound);
+                }
+                st.result_json = result_str;
+                st
+            } else {
+                let (inserted, _) = self.insert_or_replay_instant_operation_in_tx(
+                    &tx,
+                    op,
+                    None,
+                    enforce_target_lock,
+                    result_version,
+                    settled_watermarks,
+                    build_result,
+                )?;
+                inserted
+            };
+
+            tx.commit()?;
+            corpus_guard.commit();
+            overlay.finalize_committed_timeline_caches(
+                sk,
+                &new_tl_tok,
+                raw_bytes,
+                arc_state,
+                pending_hz,
+            );
+            if overlay.db.should_passive_checkpoint_on_save() {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
+            drop(conn);
+            if did_put {
+                self.on_after_put();
+            }
+            return Ok((new_raw_rev, new_tl_tok, final_op, true));
+        }
+
+        // Fallback for legacy split 3-DB layout
+        if !already_running_op {
+            if let Some(existing) =
+                self.check_operation_replay(&op.op_id, &op.target_kind, &op.request_digest)?
+            {
+                let cur_rev = self.current_revision()?;
+                return Ok((cur_rev, prev_timeline_token.to_string(), existing, false));
+            }
+        }
+        let new_raw_rev = if !source_upserts.is_empty() {
+            self.put(PutRequest {
+                expected_revision: expected_raw_revision.map(|s| s.to_string()),
+                upsert: source_upserts,
+                ..Default::default()
+            })?
+        } else {
+            self.current_revision()?
+        };
+        let new_tl_tok = overlay.save_timelines(scope, prev_timeline_token, timeline_state)?;
+        let final_op = if already_running_op {
+            let (st, _) = self.complete_operation_with_builder(
+                &op.op_id,
+                result_version,
+                settled_watermarks,
+                build_result,
+            )?;
+            st
+        } else {
+            let (st, _) = self.create_or_complete_operation_instant(
+                op,
+                enforce_target_lock,
+                result_version,
+                settled_watermarks,
+                build_result,
+            )?;
+            st
+        };
+        Ok((new_raw_rev, new_tl_tok, final_op, true))
     }
 
     pub fn create_or_get_operation(
@@ -4084,5 +6025,311 @@ impl Store {
         server
             .serve(cancel, handler)
             .map_err(|e| StoreError::other(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{open_overlay_for_store, open_unified};
+    use serde_json::json;
+
+    fn dump_hz_tables(conn: &Connection) -> serde_json::Value {
+        let mut threads = Vec::new();
+        {
+            let mut st = conn
+                .prepare("SELECT thread_id, workspace_id, title, status, (updated_at != '') FROM hz_threads ORDER BY thread_id")
+                .unwrap();
+            let mut rows = st.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                threads.push((
+                    r.get::<_, String>(0).unwrap(),
+                    r.get::<_, String>(1).unwrap(),
+                    r.get::<_, String>(2).unwrap(),
+                    r.get::<_, String>(3).unwrap(),
+                    r.get::<_, bool>(4).unwrap(),
+                ));
+            }
+        }
+        let mut events = Vec::new();
+        {
+            let mut st = conn
+                .prepare("SELECT event_id, thread_id, event_date, summary FROM hz_events ORDER BY event_id")
+                .unwrap();
+            let mut rows = st.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                events.push((
+                    r.get::<_, String>(0).unwrap(),
+                    r.get::<_, String>(1).unwrap(),
+                    r.get::<_, String>(2).unwrap(),
+                    r.get::<_, String>(3).unwrap(),
+                ));
+            }
+        }
+        let mut facts = Vec::new();
+        {
+            let mut st = conn
+                .prepare("SELECT fact_id, workspace_id, key, value, status, supersedes_fact_id, updated_at FROM hz_facts ORDER BY fact_id")
+                .unwrap();
+            let mut rows = st.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                facts.push((
+                    r.get::<_, String>(0).unwrap(),
+                    r.get::<_, String>(1).unwrap(),
+                    r.get::<_, String>(2).unwrap(),
+                    r.get::<_, String>(3).unwrap(),
+                    r.get::<_, String>(4).unwrap(),
+                    r.get::<_, String>(5).unwrap(),
+                    r.get::<_, String>(6).unwrap(),
+                ));
+            }
+        }
+        let mut directives = Vec::new();
+        {
+            let mut st = conn
+                .prepare("SELECT directive_id, workspace_id, thread_id, text, date, updated_at FROM hz_directives ORDER BY directive_id")
+                .unwrap();
+            let mut rows = st.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                directives.push((
+                    r.get::<_, String>(0).unwrap(),
+                    r.get::<_, String>(1).unwrap(),
+                    r.get::<_, String>(2).unwrap(),
+                    r.get::<_, String>(3).unwrap(),
+                    r.get::<_, String>(4).unwrap(),
+                    r.get::<_, String>(5).unwrap(),
+                ));
+            }
+        }
+        let mut evidence = Vec::new();
+        {
+            let mut st = conn
+                .prepare("SELECT target_kind, target_id, chunk_id, COUNT(*) FROM hz_evidence GROUP BY 1,2,3 ORDER BY 1,2,3")
+                .unwrap();
+            let mut rows = st.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                evidence.push((
+                    r.get::<_, String>(0).unwrap(),
+                    r.get::<_, String>(1).unwrap(),
+                    r.get::<_, String>(2).unwrap(),
+                    r.get::<_, i64>(3).unwrap(),
+                ));
+            }
+        }
+        let mut consolidated = Vec::new();
+        {
+            let mut st = conn
+                .prepare("SELECT record_id, consolidated FROM hz_records ORDER BY record_id")
+                .unwrap();
+            let mut rows = st.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                consolidated.push((
+                    r.get::<_, String>(0).unwrap(),
+                    r.get::<_, i64>(1).unwrap(),
+                ));
+            }
+        }
+        json!({
+            "threads": threads,
+            "events": events,
+            "facts": facts,
+            "directives": directives,
+            "evidence": evidence,
+            "consolidated": consolidated,
+        })
+    }
+
+    #[test]
+    fn test_incremental_hz_projection_matches_full_rebuild_and_atomic_ops() {
+        let dir_inc =
+            std::env::temp_dir().join(format!("hz-inc-proj-{}", uuid::Uuid::new_v4()));
+        let dir_ref =
+            std::env::temp_dir().join(format!("hz-ref-proj-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_inc).unwrap();
+        std::fs::create_dir_all(&dir_ref).unwrap();
+
+        let st_inc = open_unified(&dir_inc, false).unwrap();
+        let ov_inc = open_overlay_for_store(&st_inc, &dir_inc, false).unwrap();
+        let st_ref = open_unified(&dir_ref, false).unwrap();
+
+        for st in [&st_inc, &st_ref] {
+            st.register_source(
+                None,
+                RegisterSourceRequest {
+                    spec: SourceSpec {
+                        id: "src-a".to_string(),
+                        writes: "replace".to_string(),
+                        consolidation: "manual".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let mut chunk_ids = Vec::new();
+        for i in 0..12 {
+            let mut req_a = PutSourceDocumentRequest {
+                source_id: "src-a".to_string(),
+                id: format!("doc-{i}"),
+                content: format!("Document body {i} with concrete facts and events."),
+                event_at: format!("2026-10-{:02}T10:00:00Z", 10 + i),
+                ..Default::default()
+            };
+            let d_inc = st_inc.put_source_document(&mut req_a.clone()).unwrap();
+            let d_ref = st_ref.put_source_document(&mut req_a).unwrap();
+            assert_eq!(d_inc.records[0].id, d_ref.records[0].id);
+            chunk_ids.push(d_inc.records[0].id.clone());
+        }
+
+        let mut tl = empty_timeline_state();
+        let mut prev_tok = String::new();
+        for step in 0..8 {
+            let cid = chunk_ids[step].clone();
+            tl.source_processed.insert(
+                cid.clone(),
+                SourceProgress {
+                    version: (step + 1) as i64,
+                    checkpoint: 1,
+                    ..Default::default()
+                },
+            );
+            let tid = format!("T{}", (step % 3) + 1);
+            if !tl.memory.threads.iter().any(|t| t.id == tid) {
+                tl.memory.threads.push(Thread {
+                    id: tid.clone(),
+                    title: format!("Thread {tid}"),
+                    origin_record: cid.clone(),
+                });
+            }
+            tl.memory.events.push(Event {
+                event_id: String::new(),
+                thread: tid.clone(),
+                date: format!("2026-10-{:02}", 10 + step),
+                text: format!("Event summary step {step}"),
+                records: vec![cid.clone()],
+                entities: Vec::new(),
+            });
+            let fkey = format!("metric_{}", step % 2);
+            if !tl.memory.facts.contains_key(&fkey) {
+                tl.memory.fact_order.push(fkey.clone());
+            }
+            tl.memory.facts.entry(fkey).or_default().push(FactValue {
+                fact_id: String::new(),
+                value: format!("val-{step}"),
+                date: format!("2026-10-{:02}", 10 + step),
+                records: vec![cid.clone()],
+                conflict: step == 3,
+                ..Default::default()
+            });
+            tl.memory.directives.push(Directive {
+                text: format!("Directive rule {}", step % 4),
+                date: format!("2026-10-{:02}", 10 + step),
+                thread: tid,
+                records: vec![cid],
+            });
+            if step == 5 {
+                // Evict an earlier event & directive and retitle T1 to test incremental DELETE + UPDATE.
+                tl.memory.threads[0].title = "Retitled T1".to_string();
+                tl.memory.directives.remove(0);
+                tl.source_processed.remove(&chunk_ids[0]);
+            }
+
+            let (raw_rev, src_upserts) = st_inc
+                .plan_request_source_consolidations(&["src-a".to_string()], "")
+                .unwrap();
+            let op = OperationStatus {
+                op_id: format!("op-maint-{step}"),
+                target_kind: TARGET_SOURCE_CONSOLIDATE.to_string(),
+                target_id: "src-a".to_string(),
+                request_digest: format!("sha256:maint-{step}"),
+                ..Default::default()
+            };
+            let (_, next_tok, committed_op, created) = st_inc
+                .commit_maintenance_atomic(
+                    &ov_inc,
+                    Some(&raw_rev),
+                    src_upserts,
+                    Scope::default(),
+                    &prev_tok,
+                    tl.clone(),
+                    op,
+                    true,
+                    false,
+                    &format!("v{step}"),
+                    None,
+                    |st| Ok(json!({ "opId": st.op_id, "step": step }).to_string()),
+                )
+                .unwrap();
+            assert!(created);
+            assert_eq!(committed_op.state, OP_STATE_SUCCEEDED);
+            prev_tok = next_tok;
+
+            let (loaded_tl, _) = ov_inc.load_timelines(Scope::default()).unwrap();
+            tl = loaded_tl.clone();
+
+            // Full reference projection on st_ref
+            {
+                let mut ref_conn = st_ref.write_db().lock_conn().unwrap();
+                let tx = ref_conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                project_timeline_to_hz_in_tx(&tx, &Scope::default(), &loaded_tl).unwrap();
+                tx.commit().unwrap();
+            }
+
+            let dump_inc = dump_hz_tables(&st_inc.write_db().lock_conn().unwrap());
+            let dump_ref = dump_hz_tables(&st_ref.write_db().lock_conn().unwrap());
+            assert_eq!(
+                dump_inc, dump_ref,
+                "incremental hz_* diff diverged from full projection at step {step}"
+            );
+        }
+
+        // Batch instant operations group-commit + per-item OpDigestMismatch isolation
+        let batch_res = st_inc
+            .complete_operations_batch(vec![
+                InstantOperationRequest {
+                    op: OperationStatus {
+                        op_id: "op-search-1".to_string(),
+                        target_kind: TARGET_LITE_SEARCH.to_string(),
+                        target_id: "src-a".to_string(),
+                        request_digest: "sha256:s1".to_string(),
+                        ..Default::default()
+                    },
+                    enforce_target_lock: false,
+                    result_version: "rv1".to_string(),
+                    settled_watermarks: None,
+                    build_result: Box::new(|st: &OperationStatus| {
+                        Ok(json!({ "id": st.op_id }).to_string())
+                    }),
+                },
+                InstantOperationRequest {
+                    op: OperationStatus {
+                        op_id: "op-maint-0".to_string(),
+                        target_kind: TARGET_SOURCE_CONSOLIDATE.to_string(),
+                        target_id: "src-a".to_string(),
+                        request_digest: "sha256:wrong-digest".to_string(),
+                        ..Default::default()
+                    },
+                    enforce_target_lock: false,
+                    result_version: "rv-bad".to_string(),
+                    settled_watermarks: None,
+                    build_result: Box::new(|st: &OperationStatus| {
+                        Ok(json!({ "id": st.op_id }).to_string())
+                    }),
+                },
+            ])
+            .unwrap();
+        assert_eq!(batch_res.len(), 2);
+        assert!(matches!(batch_res[0], Ok((_, true))));
+        assert!(matches!(batch_res[1], Err(StoreError::OpDigestMismatch)));
+
+        ov_inc.close().unwrap();
+        st_inc.close().unwrap();
+        st_ref.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir_inc);
+        let _ = std::fs::remove_dir_all(&dir_ref);
     }
 }

@@ -25,12 +25,15 @@ pub fn new_request_id() -> String {
     hex::encode(random_bytes::<16>())
 }
 
+struct RequestInfoInner {
+    request_id: String,
+    meta: Mutex<(String, String)>,
+    no_evidence: AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct RequestInfo {
-    pub request_id: String,
-    user_prefix: Arc<Mutex<String>>,
-    roles: Arc<Mutex<String>>,
-    no_evidence: Arc<AtomicBool>,
+    inner: Arc<RequestInfoInner>,
 }
 
 impl RequestInfo {
@@ -40,38 +43,52 @@ impl RequestInfo {
             _ => new_request_id(),
         };
         Self {
-            request_id,
-            user_prefix: Arc::new(Mutex::new(String::new())),
-            roles: Arc::new(Mutex::new(String::new())),
-            no_evidence: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(RequestInfoInner {
+                request_id,
+                meta: Mutex::new((String::new(), String::new())),
+                no_evidence: AtomicBool::new(false),
+            }),
         }
     }
 
+    #[inline]
+    pub fn request_id(&self) -> &str {
+        &self.inner.request_id
+    }
+
     pub fn name_user(&self, key: &str) {
-        *self.user_prefix.lock() = short_key(key).to_string();
+        self.inner.meta.lock().0 = short_key(key).to_string();
     }
 
     pub fn name_roles(&self, by_role: &BTreeMap<String, usize>) {
         if by_role.is_empty() {
             return;
         }
-        let parts: Vec<String> = by_role
-            .iter()
-            .map(|(role, count)| format!("{role}={count}"))
-            .collect();
-        *self.roles.lock() = parts.join(",");
+        let mut out = String::new();
+        for (idx, (role, count)) in by_role.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{role}={count}");
+        }
+        self.inner.meta.lock().1 = out;
     }
 
     pub fn name_no_evidence(&self) {
-        self.no_evidence.store(true, Ordering::Relaxed);
+        self.inner.no_evidence.store(true, Ordering::Relaxed);
     }
 
     pub fn to_log_attrs(&self, status: i32, ms: i64) -> LogAttrs {
+        let (user, roles) = {
+            let g = self.inner.meta.lock();
+            (g.0.clone(), g.1.clone())
+        };
         LogAttrs {
-            user: self.user_prefix.lock().clone(),
-            request_id: self.request_id.clone(),
-            roles: self.roles.lock().clone(),
-            evidence: if self.no_evidence.load(Ordering::Relaxed) {
+            user,
+            request_id: self.inner.request_id.clone(),
+            roles,
+            evidence: if self.inner.no_evidence.load(Ordering::Relaxed) {
                 "none".to_string()
             } else {
                 String::new()
