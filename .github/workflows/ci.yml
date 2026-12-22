@@ -27,6 +27,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
@@ -57,6 +62,9 @@ jobs:
             --binary target/release/mnemon-horizon \
             --out-dir dist
 
+      - name: Test npm distribution tooling
+        run: npm test --prefix npm/cli
+
   windows:
     name: Windows Build & Smoke Check
     runs-on: windows-latest
@@ -66,6 +74,11 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -113,3 +126,6 @@ jobs:
             --binary target/release/mnemon-horizon.exe `
             --out-dir dist
           if ($LASTEXITCODE -ne 0) { throw "package-release.py failed" }
+
+      - name: Test Windows npm tooling
+        run: npm test --prefix npm/cli

@@ -1,0 +1,56 @@
+[
+  {
+    "id": "darwin-x64",
+    "platform": "darwin",
+    "arch": "x64",
+    "goos": "darwin",
+    "goarch": "amd64",
+    "alias": "@mnemon-dev/mnemon-horizon-darwin-x64",
+    "binary": "bin/mnemon-horizon"
+  },
+  {
+    "id": "darwin-arm64",
+    "platform": "darwin",
+    "arch": "arm64",
+    "goos": "darwin",
+    "goarch": "arm64",
+    "alias": "@mnemon-dev/mnemon-horizon-darwin-arm64",
+    "binary": "bin/mnemon-horizon"
+  },
+  {
+    "id": "linux-x64",
+    "platform": "linux",
+    "arch": "x64",
+    "goos": "linux",
+    "goarch": "amd64",
+    "alias": "@mnemon-dev/mnemon-horizon-linux-x64",
+    "binary": "bin/mnemon-horizon"
+  },
+  {
+    "id": "linux-arm64",
+    "platform": "linux",
+    "arch": "arm64",
+    "goos": "linux",
+    "goarch": "arm64",
+    "alias": "@mnemon-dev/mnemon-horizon-linux-arm64",
+    "binary": "bin/mnemon-horizon"
+  },
+  {
+    "id": "win32-x64",
+    "platform": "win32",
+    "arch": "x64",
+    "goos": "windows",
+    "goarch": "amd64",
+    "alias": "@mnemon-dev/mnemon-horizon-win32-x64",
+    "binary": "bin/mnemon-horizon.exe"
+  },
+  {
+    "id": "win32-arm64",
+    "platform": "win32",
+    "arch": "arm64",
+    "goos": "windows",
+    "goarch": "arm64",
+    "alias": "@mnemon-dev/mnemon-horizon-win32-arm64",
+    "binary": "bin/mnemon-horizon.exe"
+  }
+]

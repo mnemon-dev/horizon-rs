@@ -1,0 +1,45 @@
+{
+  "name": "@mnemon-dev/mnemon-horizon",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Standalone SQLite versioned memory graph & HTTP/local database engine for AI agents",
+  "type": "module",
+  "bin": {
+    "mnemon-horizon": "bin/mnemon-horizon.js"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "targets.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --experimental-test-module-mocks --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "mnemon",
+    "mnemon-horizon",
+    "horizondb",
+    "agent-memory",
+    "sqlite",
+    "bm25",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mnemon-dev/horizon-rs.git"
+  },
+  "homepage": "https://github.com/mnemon-dev/horizon-rs",
+  "bugs": {
+    "url": "https://github.com/mnemon-dev/horizon-rs/issues"
+  },
+  "license": "GPL-3.0-only",
+  "publishConfig": {
+    "access": "public"
+  },
+  "optionalDependencies": {}
+}

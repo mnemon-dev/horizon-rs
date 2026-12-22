@@ -7,10 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v1.0.0)"
+        description: "Release tag to build and publish (e.g. v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
         type: string
+      npm_only:
+        description: "Publish @mnemon-dev/mnemon-horizon to npm from existing GitHub Release assets"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -24,7 +29,8 @@ env:
 
 jobs:
   test:
-    name: Workspace Test Gate
+    name: Workspace & npm Test Gate
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -35,15 +41,24 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace test suite
         run: RUSTFLAGS="-D warnings" cargo test --locked --workspace
 
+      - name: Test npm distribution tooling
+        run: npm test --prefix npm/cli
+
   build-unix:
     name: Build ${{ matrix.os_name }}_${{ matrix.arch_name }}
     needs: test
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
@@ -53,12 +68,12 @@ jobs:
           - os_name: darwin
             arch_name: amd64
             target: x86_64-apple-darwin
-            runner: macos-latest
+            runner: macos-15-intel
             use_zig: false
           - os_name: darwin
             arch_name: arm64
             target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-15-intel
             use_zig: false
           - os_name: linux
             arch_name: amd64
@@ -119,6 +134,9 @@ jobs:
         env:
           MNEMON_VERSION: ${{ steps.meta.outputs.version }}
         run: |
+          if [ "${{ matrix.os_name }}" = "darwin" ]; then
+            export MACOSX_DEPLOYMENT_TARGET="11.0"
+          fi
           if [ "${{ matrix.use_zig }}" = "true" ]; then
             cargo zigbuild --locked --release --target "${{ matrix.target }}" --bin mnemon-horizon
           else
@@ -151,7 +169,9 @@ jobs:
           print(f"Verified macOS {arch} binary links only Apple system libraries ({len(lines)} entries).")
           PY
 
-          if [ "${{ matrix.arch_name }}" = "arm64" ]; then
+          HOST_ARCH="$(uname -m)"
+          if { [ "${{ matrix.arch_name }}" = "arm64" ] && [ "$HOST_ARCH" = "arm64" ]; } || \
+             { [ "${{ matrix.arch_name }}" = "amd64" ] && [ "$HOST_ARCH" = "x86_64" ]; }; then
             VER_OUT="$("$BIN" --version)"
             test "$VER_OUT" = "mnemon-horizon version ${{ steps.meta.outputs.version }}"
 
@@ -227,6 +247,7 @@ jobs:
   build-windows:
     name: Build windows_${{ matrix.arch_name }}
     needs: test
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
     runs-on: windows-latest
     timeout-minutes: 40
     strategy:
@@ -364,6 +385,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [build-unix, build-windows]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -435,3 +457,76 @@ jobs:
               --notes "Mnemon Horizon $TAG standalone 6-platform static release."
           fi
           gh release view "$TAG" --json tagName,assets
+
+  npm-release:
+    name: Publish npm Package (@mnemon-dev/mnemon-horizon)
+    needs: publish
+    if: >-
+      always() && (
+        needs.publish.result == 'success' ||
+        (github.event_name == 'workflow_dispatch' && inputs.npm_only)
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' && !inputs.npm_only) && inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [ -z "${RAW_TAG#v}" ]; then
+            echo "Resolved empty version from $RAW_TAG" >&2
+            exit 1
+          fi
+          echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node and npm registry authentication
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.20.0
+          registry-url: https://registry.npmjs.org
+
+      - name: Test npm distribution tooling
+        run: npm test --prefix npm/cli
+
+      - name: Download build artifacts
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.npm_only) }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download verified GitHub Release archives
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.npm_only }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "${{ steps.meta.outputs.tag }}" -R "${GITHUB_REPOSITORY}" -D dist
+          (cd dist && sha256sum -c checksums.txt)
+
+      - name: Stage npm packages
+        run: >-
+          node scripts/build-npm-packages.mjs
+          --version "${{ steps.meta.outputs.tag }}"
+          --dist dist
+          --output dist/npm
+
+      - name: Verify npm packages and launcher
+        run: node scripts/verify-npm-packages.mjs dist/npm/packages.json
+
+      - name: Publish platform artifacts, then the CLI package
+        run: node scripts/publish-npm-packages.mjs dist/npm/packages.json
+        env:
+          # Used only to bootstrap the package; trusted publishing uses OIDC.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GITHUB_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
